@@ -58,20 +58,88 @@ defmodule Quicksilver.LlmEngine.Backends.ClaudeCli do
         new_state = if new_session_id, do: Map.put(state, :session_id, new_session_id), else: state
         {:ok, response, new_state}
 
+      # Preserve session_id from error so caller can --resume on retry
+      {:error, {:cli_exit, code, sid}} when is_binary(sid) ->
+        {:error, {:cli_exit, code, sid}, Map.put(state, :session_id, sid)}
+
+      {:error, {:timeout, sid}} when is_binary(sid) ->
+        {:error, {:timeout, sid}, Map.put(state, :session_id, sid)}
+
       {:error, reason} ->
         {:error, reason}
     end
   end
 
-  @impl true
-  def health_check(_options \\ []) do
+  @probe_timeout 10_000
+
+  @doc """
+  Fast connectivity probe — actually runs Claude CLI with a trivial prompt.
+
+  Returns `:ok` if Claude CLI responds within the timeout, or
+  `{:error, reason}` if it's unreachable/broken.
+
+  ## Options
+  - `:timeout` — max wait in ms (default: #{@probe_timeout})
+  """
+  def probe(options \\ []) do
+    timeout = Keyword.get(options, :timeout, @probe_timeout)
+
     case System.find_executable("claude") do
-      nil -> {:error, :claude_cli_not_found}
-      _path -> :ok
+      nil ->
+        {:error, :claude_cli_not_found}
+
+      claude_path ->
+        args = ["-p", "reply with just: ok", "--max-turns", "1", "--output-format", "json"]
+        shell_cmd = "#{claude_path} #{Enum.map_join(args, " ", &shell_escape/1)} < /dev/null"
+
+        port = Port.open({:spawn, shell_cmd}, [
+          :binary, :exit_status, :stderr_to_stdout,
+          env: [
+            {~c"CLAUDECODE", false},
+            {~c"CLAUDE_CODE_ENTRYPOINT", false}
+          ]
+        ])
+
+        os_pid = port |> Port.info(:os_pid) |> elem(1)
+
+        result = collect_probe_output(port, os_pid, timeout)
+        result
     end
   end
 
-  @default_timeout 120_000
+  defp collect_probe_output(port, os_pid, timeout) do
+    receive do
+      {^port, {:data, _data}} ->
+        # Keep draining data until exit
+        collect_probe_output(port, os_pid, timeout)
+
+      {^port, {:exit_status, 0}} ->
+        :ok
+
+      {^port, {:exit_status, code}} ->
+        {:error, {:exit_code, code}}
+    after
+      timeout ->
+        System.cmd("kill", ["-15", to_string(os_pid)])
+        catch_port_close(port)
+        {:error, :probe_timeout}
+    end
+  end
+
+  defp catch_port_close(port) do
+    try do
+      Port.close(port)
+    catch
+      :error, :badarg -> :ok
+    end
+  end
+
+  @impl true
+  def health_check(options \\ []) do
+    probe(options)
+  end
+
+  @default_timeout 600_000
 
   defp run_claude(prompt, session_id, options) do
     stream_callback = Keyword.get(options, :stream_callback)
@@ -101,7 +169,7 @@ defmodule Quicksilver.LlmEngine.Backends.ClaudeCli do
 
       port = Port.open({:spawn, shell_cmd}, port_opts)
       os_pid = port |> Port.info(:os_pid) |> elem(1)
-      Quicksilver.SessionReaper.register(os_pid)
+      Quicksilver.SessionReaper.register(os_pid, :print)
 
       Logger.info("ClaudeCli port opened (os_pid=#{os_pid}). stream_callback=#{inspect(is_function(stream_callback))} timeout=#{timeout}")
 
@@ -143,21 +211,38 @@ defmodule Quicksilver.LlmEngine.Backends.ClaudeCli do
     end
   end
 
+  # If no stream data arrives for this long, assume the stream is hung (e.g. tool
+  # permission prompt, crashed process) and return an error.
+  @stream_idle_timeout_ms 180_000
+
   # Stream mode: buffer incoming chunks into lines, parse each NDJSON line, call callback.
   # Also listens for :stop_stream message so the caller can abort from another process.
-  defp collect_stream_output(port, line_buf, acc, timeout, callback, os_pid) do
+  # Tracks session_id from init event so we can resume on error.
+  defp collect_stream_output(port, line_buf, acc, timeout, callback, os_pid, session_id \\ nil) do
+    idle_timeout = min(timeout, @stream_idle_timeout_ms)
+
     receive do
       {^port, {:data, data}} ->
         # Append to line buffer and process complete lines
         new_buf = line_buf <> data
         {lines, remainder} = split_lines(new_buf)
 
-        # Process each complete line
-        for line <- lines, line != "" do
-          process_stream_line(line, callback)
-        end
+        # Process each complete line, extract session_id from init event
+        sid = Enum.reduce(lines, session_id, fn line, sid ->
+          line = String.trim(line)
+          if line != "" do
+            process_stream_line(line, callback)
+            # Capture session_id from init event
+            case sid do
+              nil -> extract_session_id_from_line(line)
+              _ -> sid
+            end
+          else
+            sid
+          end
+        end)
 
-        collect_stream_output(port, remainder, acc <> data, timeout, callback, os_pid)
+        collect_stream_output(port, remainder, acc <> data, timeout, callback, os_pid, sid)
 
       {^port, {:exit_status, 0}} ->
         Quicksilver.SessionReaper.deregister(os_pid)
@@ -171,9 +256,33 @@ defmodule Quicksilver.LlmEngine.Backends.ClaudeCli do
 
       {^port, {:exit_status, code}} ->
         Quicksilver.SessionReaper.deregister(os_pid)
-        Logger.error("Stream port exited #{code}, acc=#{byte_size(acc)} bytes: #{String.slice(acc, 0..300)}")
-        safe_callback(callback, %{type: :error, message: "CLI exited with code #{code}: #{String.slice(acc, 0..300)}"})
-        {:error, "Claude CLI failed (exit #{code}): #{String.slice(acc, 0..200)}"}
+
+        # Log the full tail of the stream (where disconnect/error reason lives)
+        tail = acc |> String.split("\n") |> Enum.reject(&(&1 == "")) |> Enum.slice(-30..-1//1) |> Enum.join("\n")
+        Logger.error("Stream port exited #{code}, acc=#{byte_size(acc)} bytes, session=#{session_id || "unknown"}\nTAIL:\n#{tail}")
+
+        # Dump full stream to crash log file for forensics
+        dump_crash_log(acc, session_id, code)
+
+        # Check for rate limiting BEFORE attempting salvage
+        if rate_limited?(acc) do
+          resets_at = extract_rate_limit_reset(acc)
+          Logger.warning("Rate limited — resets at #{resets_at || "unknown"}")
+          safe_callback(callback, %{type: :error, message: "rate_limited", resets_at: resets_at, session_id: session_id})
+          {:error, {:rate_limited, resets_at}}
+        else
+          # Try to salvage partial results from accumulated output
+          case salvage_stream_output(acc, session_id) do
+            {:ok, text, sid} ->
+              Logger.warning("Salvaged partial result from crashed stream (#{byte_size(acc)} bytes, session=#{sid})")
+              safe_callback(callback, %{type: :complete, result: text, session_id: sid})
+              {:ok, text, sid}
+
+            :no_salvage ->
+              safe_callback(callback, %{type: :error, message: "CLI exited with code #{code}", session_id: session_id})
+              {:error, {:cli_exit, code, session_id}}
+          end
+        end
 
       :stop_stream ->
         Quicksilver.SessionReaper.deregister(os_pid)
@@ -182,13 +291,92 @@ defmodule Quicksilver.LlmEngine.Backends.ClaudeCli do
         safe_callback(callback, %{type: :error, message: "Stopped by user"})
         {:error, :stopped}
     after
-      timeout ->
+      idle_timeout ->
         Quicksilver.SessionReaper.deregister(os_pid)
         Port.close(port)
-        Logger.error("Stream port timed out after #{div(timeout, 1000)}s")
-        safe_callback(callback, %{type: :error, message: "Timed out after #{div(timeout, 1000)}s"})
-        {:error, "Claude CLI timed out after #{div(timeout, 1000)}s"}
+        Logger.error("Stream idle timeout — no data for #{div(idle_timeout, 1000)}s (session=#{session_id || "unknown"}). Stream likely hung (tool permission prompt, crashed process, or waiting for input).")
+        safe_callback(callback, %{type: :error, message: "Stream idle timeout after #{div(idle_timeout, 1000)}s — no data received", session_id: session_id})
+        {:error, {:idle_timeout, session_id}}
     end
+  end
+
+  # Extract session_id from a stream-json init line
+  defp extract_session_id_from_line(line) do
+    case Jason.decode(line) do
+      {:ok, %{"session_id" => sid}} when is_binary(sid) -> sid
+      _ -> nil
+    end
+  end
+
+  # Try to extract useful text from accumulated stream output after a crash.
+  # The session produced work before dying — don't throw it away.
+  defp rate_limited?(acc) do
+    String.contains?(acc, "rate_limit_event") or
+      String.contains?(acc, "\"error\":\"rate_limit\"") or
+      String.contains?(acc, "You've hit your limit")
+  end
+
+  defp extract_rate_limit_reset(acc) do
+    acc
+    |> String.split("\n")
+    |> Enum.find_value(fn line ->
+      case Jason.decode(String.trim(line)) do
+        {:ok, %{"type" => "rate_limit_event", "rate_limit_info" => %{"resetsAt" => ts}}} ->
+          ts
+        _ -> nil
+      end
+    end)
+  end
+
+  defp salvage_stream_output(acc, session_id) when byte_size(acc) > 100 do
+    # Look for the last assistant message with text content
+    text =
+      acc
+      |> String.split("\n")
+      |> Enum.reverse()
+      |> Enum.flat_map(fn line ->
+        case Jason.decode(String.trim(line)) do
+          {:ok, %{"type" => "assistant", "message" => %{"content" => content}}} when is_list(content) ->
+            Enum.flat_map(content, fn
+              %{"type" => "text", "text" => t} -> [t]
+              _ -> []
+            end)
+          {:ok, %{"type" => "assistant", "message" => %{"content" => t}}} when is_binary(t) -> [t]
+          _ -> []
+        end
+      end)
+      |> Enum.reverse()
+      |> Enum.join("\n")
+
+    sid = session_id || extract_session_id_from_acc(acc)
+
+    if text != "" do
+      {:ok, text, sid}
+    else
+      :no_salvage
+    end
+  end
+  defp salvage_stream_output(_, _), do: :no_salvage
+
+  # Fallback session_id extraction from full accumulated output
+  defp extract_session_id_from_acc(acc) do
+    case Regex.run(~r/"session_id"\s*:\s*"([^"]+)"/, acc) do
+      [_, sid] -> sid
+      _ -> nil
+    end
+  end
+
+  # Dump full stream output to a crash log file for forensic analysis
+  defp dump_crash_log(acc, session_id, exit_code) do
+    dir = Path.join([System.user_home!(), "memex", "Telaranrhiod", "agents", "logs", "cli_crashes"])
+    File.mkdir_p!(dir)
+    ts = DateTime.utc_now() |> Calendar.strftime("%Y%m%d_%H%M%S")
+    sid_short = if session_id, do: String.slice(session_id, 0..7), else: "nosid"
+    path = Path.join(dir, "crash_#{ts}_exit#{exit_code}_#{sid_short}.jsonl")
+    File.write!(path, acc)
+    Logger.info("Stream crash log saved: #{path} (#{byte_size(acc)} bytes)")
+  rescue
+    e -> Logger.warning("Failed to save crash log: #{inspect(e)}")
   end
 
   # Split buffer into complete lines and a remainder (incomplete last line)
