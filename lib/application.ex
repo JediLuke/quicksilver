@@ -14,9 +14,15 @@ defmodule Quicksilver.Application do
       # LLM Engine — always starts, zero agentic dependencies
       Quicksilver.LlmEngine.Backends.LlamaCpp,
 
+      # Claude CLI Server Pool — pre-warmed persistent claude processes
+      Quicksilver.LlmEngine.Backends.ClaudeCliServer.Pool,
+
       # Agentic — tools registry and cache (agents are stateless, no process needed)
       Quicksilver.Tools.Registry,
-      Quicksilver.Tools.RepositoryMap.Cache.Server
+      Quicksilver.Tools.RepositoryMap.Cache.Server,
+
+      # MCP — external tool servers (reads config, starts nothing if unconfigured)
+      Quicksilver.Mcp.Manager
     ]
 
     opts = [strategy: :one_for_one, name: Quicksilver.Supervisor]
