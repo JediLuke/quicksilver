@@ -537,6 +537,8 @@ defmodule Quicksilver.LlmEngine.Backends.ClaudeCli do
     |> maybe_add_permission_mode(Keyword.get(options, :permission_mode))
     |> maybe_add_dirs(Keyword.get(options, :add_dirs))
     |> maybe_add_disallowed_tools(Keyword.get(options, :disallowed_tools))
+    |> maybe_add_mcp_config(Keyword.get(options, :mcp_config))
+    |> maybe_add_strict_mcp_config(Keyword.get(options, :strict_mcp_config))
   end
 
   defp maybe_add_resume(args, nil), do: args
@@ -574,6 +576,15 @@ defmodule Quicksilver.LlmEngine.Backends.ClaudeCli do
   defp maybe_add_disallowed_tools(args, tools) do
     Enum.reduce(tools, args, fn tool, acc -> acc ++ ["--disallowedTools", tool] end)
   end
+
+  defp maybe_add_mcp_config(args, nil), do: args
+  defp maybe_add_mcp_config(args, path) when is_binary(path), do: args ++ ["--mcp-config", path]
+  defp maybe_add_mcp_config(args, paths) when is_list(paths) do
+    Enum.reduce(paths, args, fn path, acc -> acc ++ ["--mcp-config", path] end)
+  end
+
+  defp maybe_add_strict_mcp_config(args, true), do: args ++ ["--strict-mcp-config"]
+  defp maybe_add_strict_mcp_config(args, _), do: args
 
   defp parse_output(output) do
     case Jason.decode(output) do
