@@ -57,9 +57,9 @@ defmodule Quicksilver.LlmEngine.Backends.LlamaCpp do
 
   @impl Quicksilver.LlmEngine.Backend
   def complete(messages, options \\ []) do
-    # Use receive_timeout for LLM processing time (default 2min, streaming gets more)
+    # Use receive_timeout for LLM processing time (default 5min for local models)
     # GenServer.call timeout must be longer to account for HTTP + processing
-    receive_timeout = Keyword.get(options, :timeout, 120_000)
+    receive_timeout = Keyword.get(options, :timeout, 300_000)
     call_timeout = if Keyword.has_key?(options, :stream_callback),
       do: receive_timeout + 30_000,
       else: receive_timeout + 10_000
@@ -73,6 +73,15 @@ defmodule Quicksilver.LlmEngine.Backends.LlamaCpp do
       {:error, reason} -> {:error, reason}
     end
   end
+
+  @doc """
+  Check if the backend supports native tool calling.
+
+  When true, the Conversation module should pass tools via the :tools option
+  in OpenAI format rather than injecting them into the prompt.
+  """
+  @impl Quicksilver.LlmEngine.Backend
+  def supports_native_tools?, do: true
 
   @impl Quicksilver.LlmEngine.Backend
   def health_check(_options \\ []) do
@@ -170,6 +179,10 @@ defmodule Quicksilver.LlmEngine.Backends.LlamaCpp do
 
         args = maybe_add_optional_arg(args, config, :mmproj_file, "--mmproj", config.model_path)
         args = maybe_add_optional_arg(args, config, :chat_template, "--chat-template")
+        args = maybe_add_optional_arg(args, config, :parallel, "--parallel")
+        args = maybe_add_optional_arg(args, config, :cache_type_k, "--cache-type-k")
+        args = maybe_add_optional_arg(args, config, :cache_type_v, "--cache-type-v")
+        args = if config[:flash_attn], do: args ++ ["--flash-attn", "on"], else: args
 
         Logger.info("""
         Starting standalone llama.cpp server on port #{config.port}
@@ -456,6 +469,19 @@ defmodule Quicksilver.LlmEngine.Backends.LlamaCpp do
 
   @impl GenServer
   def handle_call({:complete, messages, options}, from, state) do
+    # Auto-recover: if marked not ready, probe the server. An external restart
+    # (or manual start) may have brought it back since we last checked.
+    state = if not state.ready do
+      case Req.get("#{state.base_url}/health", receive_timeout: 2_000) do
+        {:ok, %{status: 200}} ->
+          Logger.info("LlamaCpp backend: server recovered (external restart detected)")
+          %{state | ready: true, owned_server: false}
+        _ -> state
+      end
+    else
+      state
+    end
+
     if not state.ready do
       {:reply, {:error, :not_ready}, state}
     else
@@ -526,10 +552,17 @@ defmodule Quicksilver.LlmEngine.Backends.LlamaCpp do
 
   defp do_non_streaming_complete(messages, options, state) do
     payload = build_payload(messages, options)
+    timeout = Keyword.get(options, :timeout, 300_000)
 
-    case Req.post("#{state.base_url}/v1/chat/completions", json: payload, receive_timeout: 120_000) do
-      {:ok, %{status: 200, body: %{"choices" => [%{"message" => %{"content" => content}} | _]}}} ->
-        {:ok, strip_thinking_tags(content)}
+    case Req.post("#{state.base_url}/v1/chat/completions",
+      json: payload,
+      receive_timeout: timeout,
+      retry: :transient,
+      max_retries: 2,
+      retry_delay: fn n -> n * 1000 end
+    ) do
+      {:ok, %{status: 200, body: %{"choices" => [%{"message" => message} | _]}}} ->
+        parse_completion_message(message)
       {:ok, response} ->
         {:error, {:unexpected_response, response}}
       {:error, reason} ->
@@ -537,28 +570,97 @@ defmodule Quicksilver.LlmEngine.Backends.LlamaCpp do
     end
   end
 
+  defp parse_completion_message(%{"tool_calls" => [_ | _] = tool_calls}) do
+    # Native tool call response — return structured data
+    parsed = Enum.map(tool_calls, fn tc ->
+      func = tc["function"] || %{}
+      name = func["name"] || ""
+      args = case func["arguments"] do
+        a when is_binary(a) ->
+          case Jason.decode(a) do
+            {:ok, decoded} -> decoded
+            {:error, _} -> %{"raw" => a}
+          end
+        a when is_map(a) -> a
+        _ -> %{}
+      end
+      %{id: tc["id"], name: name, arguments: args}
+    end)
+    {:ok, {:tool_calls, parsed}}
+  end
+
+  defp parse_completion_message(%{"content" => content}) when is_binary(content) do
+    # Content may contain reasoning spillover from reasoning_content (Qwen3.5 splits
+    # across fields). strip_thinking_tags handles orphaned </think> tags.
+    {:ok, strip_thinking_tags(content)}
+  end
+
+  defp parse_completion_message(%{"content" => nil, "tool_calls" => nil}) do
+    {:ok, ""}
+  end
+
+  defp parse_completion_message(message) do
+    case Map.get(message, "content") do
+      c when is_binary(c) -> {:ok, strip_thinking_tags(c)}
+      _ -> {:error, {:unexpected_message, message}}
+    end
+  end
+
   defp do_streaming_complete(messages, options, callback, state) do
     url = "#{state.base_url}/v1/chat/completions"
     payload = build_payload(messages, options) |> Map.put("stream", true)
-    acc = :erlang.make_ref()
-    Process.put(acc, "")
+    text_acc = :erlang.make_ref()
+    tool_acc = :erlang.make_ref()
+    Process.put(text_acc, "")
+    Process.put(tool_acc, %{})  # %{index => %{id, name, arguments_str}}
 
     result = Req.post(url,
       json: payload,
       into: fn {:data, chunk}, {req, resp} ->
-        parse_sse_chunks(chunk, callback, acc)
+        parse_sse_chunks_v2(chunk, callback, text_acc, tool_acc)
         {:cont, {req, resp}}
       end,
-      receive_timeout: Keyword.get(options, :timeout, 120_000)
+      receive_timeout: Keyword.get(options, :timeout, 300_000),
+      retry: fn _req, response_or_exception ->
+        # Reset accumulators on retry so we don't get partial duplicates
+        case response_or_exception do
+          %Req.TransportError{} ->
+            Process.put(text_acc, "")
+            Process.put(tool_acc, %{})
+            true
+          _ ->
+            false
+        end
+      end,
+      max_retries: 2,
+      retry_delay: fn n -> n * 1000 end
     )
 
-    full_text = Process.get(acc, "")
-    Process.delete(acc)
+    full_text = Process.get(text_acc, "")
+    tool_calls_map = Process.get(tool_acc, %{})
+    Process.delete(text_acc)
+    Process.delete(tool_acc)
 
     case result do
       {:ok, %{status: 200}} ->
         callback.(%{type: :complete})
-        {:ok, strip_thinking_tags(full_text)}
+
+        if map_size(tool_calls_map) > 0 do
+          # Assemble accumulated tool call deltas into structured result
+          parsed = tool_calls_map
+            |> Enum.sort_by(fn {idx, _} -> idx end)
+            |> Enum.map(fn {_idx, tc} ->
+              args = case Jason.decode(tc.arguments_str || "") do
+                {:ok, decoded} -> decoded
+                {:error, _} -> %{"raw" => tc.arguments_str}
+              end
+              %{id: tc.id, name: tc.name, arguments: args}
+            end)
+          {:ok, {:tool_calls, parsed}}
+        else
+          {:ok, strip_thinking_tags(full_text)}
+        end
+
       {:ok, resp} ->
         callback.(%{type: :error, message: "Unexpected status: #{resp.status}"})
         {:error, {:unexpected_response, resp}}
@@ -569,19 +671,42 @@ defmodule Quicksilver.LlmEngine.Backends.LlamaCpp do
   end
 
   defp build_payload(messages, options) do
-    %{
+    payload = %{
       "messages" => Enum.map(messages, &encode_message/1),
       "temperature" => Keyword.get(options, :temperature, 0.7),
       "top_p" => Keyword.get(options, :top_p, 0.8),
       "max_tokens" => Keyword.get(options, :max_tokens, 4096)
     }
+
+    # Add native tool calling if tools are provided
+    case Keyword.get(options, :tools) do
+      tools when is_list(tools) and tools != [] ->
+        payload
+        |> Map.put("tools", tools)
+        |> Map.put("tool_choice", Keyword.get(options, :tool_choice, "auto"))
+      _ ->
+        payload
+    end
+  end
+
+  # Assistant message with tool calls (native tool calling)
+  defp encode_message(%{role: "assistant", tool_calls: tool_calls}) when is_list(tool_calls) do
+    %{"role" => "assistant", "content" => nil, "tool_calls" => tool_calls}
+  end
+
+  # Tool result message (native tool calling)
+  defp encode_message(%{role: "tool", tool_call_id: id, content: content}) do
+    %{"role" => "tool", "tool_call_id" => id, "content" => content}
   end
 
   defp encode_message(%{role: role, content: content}) when is_binary(content),
-    do: %{"role" => role, "content" => content}
+    do: %{"role" => to_string(role), "content" => content}
+
+  defp encode_message(%{role: role, content: nil}),
+    do: %{"role" => to_string(role), "content" => ""}
 
   defp encode_message(%{role: role, content: content}) when is_list(content),
-    do: %{"role" => role, "content" => Enum.map(content, &encode_content_block/1)}
+    do: %{"role" => to_string(role), "content" => Enum.map(content, &encode_content_block/1)}
 
   defp encode_content_block(%{type: "text", text: text}),
     do: %{"type" => "text", "text" => text}
@@ -589,7 +714,7 @@ defmodule Quicksilver.LlmEngine.Backends.LlamaCpp do
   defp encode_content_block(%{type: "image_url", image_url: %{url: url}}),
     do: %{"type" => "image_url", "image_url" => %{"url" => url}}
 
-  defp parse_sse_chunks(chunk, callback, acc) do
+  defp parse_sse_chunks_v2(chunk, callback, text_acc, tool_acc) do
     chunk
     |> String.split("\n")
     |> Enum.each(fn line ->
@@ -601,19 +726,54 @@ defmodule Quicksilver.LlmEngine.Backends.LlamaCpp do
         "" -> :ok
         json_str ->
           case Jason.decode(json_str) do
-            {:ok, %{"choices" => [%{"delta" => %{"content" => token}} | _]}} when is_binary(token) ->
-              callback.(%{type: :text, text: token})
-              Process.put(acc, Process.get(acc, "") <> token)
+            {:ok, %{"choices" => [%{"delta" => delta} | _]}} ->
+              # Handle text content delta
+              if is_binary(delta["content"]) and delta["content"] != "" do
+                callback.(%{type: :text, text: delta["content"]})
+                Process.put(text_acc, Process.get(text_acc, "") <> delta["content"])
+              end
+
+              # Handle tool call deltas (accumulated incrementally)
+              if is_list(delta["tool_calls"]) and tool_acc != nil do
+                Enum.each(delta["tool_calls"], fn tc_delta ->
+                  idx = tc_delta["index"] || 0
+                  current = Process.get(tool_acc, %{})
+                  existing = Map.get(current, idx, %{id: nil, name: "", arguments_str: ""})
+
+                  updated = %{
+                    id: tc_delta["id"] || existing.id,
+                    name: (tc_delta["function"]["name"] || "") <> (existing.name || ""),
+                    arguments_str: existing.arguments_str <> (get_in(tc_delta, ["function", "arguments"]) || "")
+                  }
+
+                  # First delta for this index has the full name, subsequent ones append args
+                  updated = if tc_delta["id"] do
+                    # First chunk — name comes complete
+                    %{updated | name: tc_delta["function"]["name"] || ""}
+                  else
+                    # Continuation — keep existing name, append args
+                    %{updated | name: existing.name}
+                  end
+
+                  Process.put(tool_acc, Map.put(current, idx, updated))
+
+                  callback.(%{type: :tool_use, name: updated.name, partial_args: updated.arguments_str})
+                end)
+              end
+
             _ -> :ok
           end
       end
     end)
   end
 
-  # TODO: Preserve thinking content instead of discarding — see memory/future_work.md
+  # Strip thinking/reasoning content from model output.
+  # Qwen3.5 splits output: reasoning_content gets `<think>...`, content gets `...</think>\nAnswer`.
+  # Handle both full `<think>...</think>` blocks and orphaned `</think>` (opening tag in other field).
   defp strip_thinking_tags(text) do
     text
     |> String.replace(~r/<think>.*?<\/think>\s*/s, "")
+    |> String.replace(~r/^.*<\/think>\s*/s, "")
     |> String.trim()
   end
 
@@ -703,6 +863,11 @@ defmodule Quicksilver.LlmEngine.Backends.LlamaCpp do
 
     args = maybe_add_optional_arg(args, config, :mmproj_file, "--mmproj", config.model_path)
     args = maybe_add_optional_arg(args, config, :chat_template, "--chat-template")
+    args = maybe_add_optional_arg(args, config, :parallel, "--parallel")
+    args = maybe_add_optional_arg(args, config, :cache_type_k, "--cache-type-k")
+    args = maybe_add_optional_arg(args, config, :cache_type_v, "--cache-type-v")
+    args = if config[:flash_attn], do: args ++ ["--flash-attn", "on"], else: args
+    args = maybe_add_optional_arg(args, config, :cache_ram, "--cache-ram")
 
     shell_cmd = "exec #{config.server_path} #{Enum.map_join(args, " ", &shell_quote/1)} > #{log_file} 2>&1"
 
@@ -727,6 +892,7 @@ defmodule Quicksilver.LlmEngine.Backends.LlamaCpp do
     case config[key] do
       nil -> args
       value ->
+        value = to_string(value)
         full_value = if prefix, do: prefix <> "/" <> value, else: value
         args ++ [flag, full_value]
     end
