@@ -43,19 +43,43 @@ defmodule Quicksilver.LlmEngine.Backends.ClaudeCliServer do
   @impl true
   def complete(messages, options \\ []) do
     prompt = messages_to_prompt(messages)
+    checkout_opts = extract_checkout_opts(options)
 
-    case Pool.checkout() do
-      {:ok, ref, pid} ->
-        result = Pool.send_message(pid, prompt, options)
-        Pool.checkin(ref, clear_session: true)
-
-        case result do
-          {:ok, response, _session_id} -> {:ok, response}
-          {:error, reason} -> {:error, reason}
+    case Pool.checkout(checkout_opts) do
+      {:ok, ref, :warming} ->
+        # Worker is being recycled — wait for it
+        receive do
+          {:pool_worker_ready, ^ref, pid} ->
+            do_send_and_checkin(pid, ref, prompt, options)
+        after
+          30_000 -> {:error, :checkout_timeout}
         end
+
+      {:ok, ref, pid} ->
+        do_send_and_checkin(pid, ref, prompt, options)
 
       {:error, reason} ->
         {:error, reason}
+    end
+  end
+
+  defp do_send_and_checkin(pid, ref, prompt, options) do
+    try do
+      result = Pool.send_message(pid, prompt, options)
+      Pool.checkin(ref, clear_session: true)
+
+      case result do
+        {:ok, response, _session_id} -> {:ok, response}
+        {:error, reason} -> {:error, reason}
+      end
+    rescue
+      e ->
+        Pool.checkin(ref, clear_session: true)
+        {:error, Exception.message(e)}
+    catch
+      :exit, reason ->
+        Pool.checkin(ref, clear_session: true)
+        {:error, {:worker_exit, reason}}
     end
   end
 
@@ -73,22 +97,32 @@ defmodule Quicksilver.LlmEngine.Backends.ClaudeCliServer do
             messages_to_prompt(messages)
           end
 
-        case Pool.send_message(pid, prompt, options) do
-          {:ok, response, session_id} ->
-            if clear_session do
-              Pool.checkin(ref, clear_session: true)
-              {:ok, response, %{}}
-            else
-              new_state = state
-                |> Map.put(:session_active, true)
-                |> Map.put(:session_id, session_id)
-              {:ok, response, new_state}
-            end
+        try do
+          case Pool.send_message(pid, prompt, options) do
+            {:ok, response, session_id} ->
+              if clear_session do
+                Pool.checkin(ref, clear_session: true)
+                {:ok, response, %{}}
+              else
+                new_state = state
+                  |> Map.put(:session_active, true)
+                  |> Map.put(:session_id, session_id)
+                {:ok, response, new_state}
+              end
 
-          {:error, reason} ->
-            Logger.error("ClaudeCliServer: request failed: #{inspect(reason)}")
+            {:error, reason} ->
+              Logger.error("ClaudeCliServer: request failed: #{inspect(reason)}")
+              Pool.checkin(ref, clear_session: true)
+              {:error, reason}
+          end
+        rescue
+          e ->
             Pool.checkin(ref, clear_session: true)
-            {:error, reason}
+            {:error, Exception.message(e)}
+        catch
+          :exit, reason ->
+            Pool.checkin(ref, clear_session: true)
+            {:error, {:worker_exit, reason}}
         end
 
       {:error, reason} ->
@@ -119,7 +153,8 @@ defmodule Quicksilver.LlmEngine.Backends.ClaudeCliServer do
   end
 
   defp get_fresh_checkout(state) do
-    case Pool.checkout() do
+    checkout_opts = Map.get(state, :checkout_opts, [])
+    case Pool.checkout(checkout_opts) do
       {:ok, ref, pid} ->
         new_state = state
           |> Map.put(:worker_pid, pid)
@@ -128,6 +163,18 @@ defmodule Quicksilver.LlmEngine.Backends.ClaudeCliServer do
 
       {:error, reason} ->
         {:error, reason}
+    end
+  end
+
+  # Extract pool checkout options from LLM call options.
+  # Callers can pass `profile: "software_engineer"` or raw config.
+  defp extract_checkout_opts(options) do
+    cond do
+      profile = Keyword.get(options, :profile) ->
+        [profile: profile]
+      true ->
+        # No explicit profile — use "default"
+        []
     end
   end
 

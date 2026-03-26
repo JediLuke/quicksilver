@@ -213,7 +213,9 @@ defmodule Quicksilver.LlmEngine.Backends.ClaudeCli do
 
   # If no stream data arrives for this long, assume the stream is hung (e.g. tool
   # permission prompt, crashed process) and return an error.
-  @stream_idle_timeout_ms 180_000
+  # 600s (10 min) — tools like run_spex and run_compile can legitimately take
+  # several minutes with no stream output while waiting for the tool result.
+  @stream_idle_timeout_ms 600_000
 
   # Stream mode: buffer incoming chunks into lines, parse each NDJSON line, call callback.
   # Also listens for :stop_stream message so the caller can abort from another process.
