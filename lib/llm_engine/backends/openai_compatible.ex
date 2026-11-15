@@ -81,8 +81,9 @@ defmodule Quicksilver.LlmEngine.Backends.OpenAICompatible do
   @doc """
   Build the request body for `/chat/completions`.
 
-  Options: `:tools` (list of tool info maps from the registry), `:model`,
-  `:max_tokens`, `:temperature`, `:top_p`.
+  Options: `:tools` (tool info maps from the registry, or entries already in
+  OpenAI format), `:tool_choice`, `:model`, `:max_tokens`, `:temperature`,
+  `:top_p`, `:top_k` (llama.cpp and some other servers accept it).
   """
   def build_chat_payload(config, messages, options) do
     messages =
@@ -99,13 +100,18 @@ defmodule Quicksilver.LlmEngine.Backends.OpenAICompatible do
     # Sampling params are only sent when set, so the server's per-model
     # defaults (e.g. --temp/--top-p in its launch script) apply otherwise
     payload =
-      Enum.reduce([:model, :temperature, :top_p], payload, fn key, acc ->
+      Enum.reduce([:model, :temperature, :top_p, :top_k], payload, fn key, acc ->
         maybe_put(acc, key, Keyword.get(options, key, Map.get(config, key)))
       end)
 
-    case Keyword.get(options, :tools, []) do
-      [] -> payload
-      tools -> Map.put(payload, :tools, Quicksilver.Tools.Formatter.to_openai_tools(tools))
+    case Keyword.get(options, :tools) do
+      none when none in [nil, []] ->
+        payload
+
+      tools ->
+        payload
+        |> Map.put(:tools, Quicksilver.Tools.Formatter.to_openai_tools(tools))
+        |> maybe_put(:tool_choice, Keyword.get(options, :tool_choice))
     end
   end
 

@@ -11,15 +11,19 @@ defmodule Quicksilver.LlmEngine do
     openai_compatible: Quicksilver.LlmEngine.Backends.OpenAICompatible,
     openai: Quicksilver.LlmEngine.Backends.OpenAI,
     anthropic: Quicksilver.LlmEngine.Backends.Anthropic,
-    claude_cli: Quicksilver.LlmEngine.Backends.ClaudeCli
+    mistral: Quicksilver.LlmEngine.Backends.Mistral,
+    claude_cli: Quicksilver.LlmEngine.Backends.ClaudeCli,
+    claude_cli_server: Quicksilver.LlmEngine.Backends.ClaudeCliServer
   }
 
   @backend_labels %{
     llama_cpp: "Llama.cpp (local)",
     claude_cli: "Claude CLI",
+    claude_cli_server: "Claude CLI (Pooled)",
     openai_compatible: "OpenAI-compatible API",
     openai: "OpenAI",
-    anthropic: "Anthropic API"
+    anthropic: "Anthropic API",
+    mistral: "Mistral"
   }
 
   def available_backends, do: Map.keys(@backends)
@@ -70,11 +74,14 @@ defmodule Quicksilver.LlmEngine do
   Send a completion request with state tracking (for stateful backends).
 
   Returns `{:ok, response, updated_state}` or `{:error, reason}`.
+  Response may be a string or `{:tool_calls, calls, assistant_message}` for
+  backends with native tool calling support (see `native_tools?/1`).
+
   Falls back to `complete/2` and returns state unchanged if the backend
   doesn't implement `complete_with_state/3`.
   """
   @spec complete_with_state([map()], map(), keyword()) ::
-          {:ok, String.t(), map()} | {:error, term()}
+          {:ok, String.t() | {:tool_calls, list(), map()}, map()} | {:error, term()}
   def complete_with_state(messages, state, opts \\ []) do
     {backend_key, opts} = Keyword.pop_lazy(opts, :backend, &default_backend/0)
     backend = resolve_backend(backend_key)

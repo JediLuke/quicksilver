@@ -23,6 +23,22 @@ defmodule Quicksilver.LlmEngine.Backends.OpenAICompatibleTest do
     end
   end
 
+  describe "Formatter.to_openai_tools/1 edge cases" do
+    test "passes entries already in OpenAI format through" do
+      preformatted = %{"type" => "function", "function" => %{"name" => "x", "parameters" => %{}}}
+      assert [^preformatted] = Formatter.to_openai_tools([preformatted])
+    end
+
+    test "fills in a missing description and schema" do
+      assert [%{function: %{description: "", parameters: %{type: "object", properties: %{}}}}] =
+               Formatter.to_openai_tools([%{name: "bare", description: nil, parameters_schema: nil}])
+    end
+
+    test "tools_to_openai_format/1 is an alias" do
+      assert Formatter.tools_to_openai_format(@tools) == Formatter.to_openai_tools(@tools)
+    end
+  end
+
   describe "build_chat_payload/3" do
     test "includes model, messages and tools" do
       messages = [%{role: "user", content: "hi"}]

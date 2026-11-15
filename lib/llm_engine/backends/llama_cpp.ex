@@ -191,6 +191,7 @@ defmodule Quicksilver.LlmEngine.Backends.LlamaCpp do
 
         args = maybe_add_optional_arg(args, config, :mmproj_file, "--mmproj", config.model_path)
         args = maybe_add_optional_arg(args, config, :chat_template, "--chat-template")
+        args = maybe_add_perf_args(args, config)
         args = maybe_add_jinja(args, config)
 
         Logger.info("""
@@ -487,8 +488,7 @@ defmodule Quicksilver.LlmEngine.Backends.LlamaCpp do
     else
       callback = Keyword.get(options, :stream_callback)
 
-      # Streaming only parses text deltas, so tool-calling requests don't stream
-      if callback && !Keyword.has_key?(options, :tools) do
+      if callback do
         # Streaming — run in a Task to avoid blocking GenServer
         Task.start(fn ->
           result = do_streaming_complete(messages, options, callback, state)
@@ -552,10 +552,16 @@ defmodule Quicksilver.LlmEngine.Backends.LlamaCpp do
 
 
   defp do_non_streaming_complete(messages, options, state) do
-    case OpenAICompatible.chat(chat_config(state), messages, options) do
+    case OpenAICompatible.chat(chat_config(state), messages, Keyword.put(options, :req_options, retry_options())) do
       {:ok, text} when is_binary(text) -> {:ok, strip_thinking_tags(text)}
       other -> other
     end
+  end
+
+  # A local server can drop a connection mid-load or under memory pressure;
+  # retry POSTs on transient errors (Req only retries GET/HEAD by default).
+  defp retry_options do
+    [retry: :transient, max_retries: 2, retry_delay: fn n -> n * 1000 end]
   end
 
   # gpt-oss expects its reasoning echoed back between tool calls, and
@@ -566,11 +572,15 @@ defmodule Quicksilver.LlmEngine.Backends.LlamaCpp do
     |> Map.put_new(:send_reasoning, true)
   end
 
+  # Streams text deltas to the callback while assembling tool-call deltas.
+  # The assembled message goes through OpenAICompatible.parse_chat_response/1,
+  # so streamed and non-streamed tool calls come back in the same shape:
+  # `{:ok, {:tool_calls, calls, assistant_message}}`.
   defp do_streaming_complete(messages, options, callback, state) do
     url = "#{state.base_url}/v1/chat/completions"
     payload = OpenAICompatible.build_chat_payload(chat_config(state), messages, options) |> Map.put(:stream, true)
     acc = :erlang.make_ref()
-    Process.put(acc, "")
+    Process.put(acc, empty_stream_acc())
 
     result = Req.post(url,
       json: payload,
@@ -578,23 +588,54 @@ defmodule Quicksilver.LlmEngine.Backends.LlamaCpp do
         parse_sse_chunks(chunk, callback, acc)
         {:cont, {req, resp}}
       end,
-      receive_timeout: Keyword.fetch!(options, :timeout)
+      receive_timeout: Keyword.fetch!(options, :timeout),
+      retry: fn _req, response_or_exception ->
+        case response_or_exception do
+          %Req.TransportError{} ->
+            # Reset so a retried stream doesn't append to a partial one
+            Process.put(acc, empty_stream_acc())
+            true
+
+          _ ->
+            false
+        end
+      end,
+      max_retries: 2,
+      retry_delay: fn n -> n * 1000 end
     )
 
-    full_text = Process.get(acc, "")
+    streamed = Process.get(acc)
     Process.delete(acc)
 
     case result do
       {:ok, %{status: 200}} ->
         callback.(%{type: :complete})
-        {:ok, strip_thinking_tags(full_text)}
+        finish_stream(streamed)
+
       {:ok, resp} ->
         callback.(%{type: :error, message: "Unexpected status: #{resp.status}"})
         {:error, {:unexpected_response, resp}}
+
       {:error, reason} ->
         callback.(%{type: :error, message: inspect(reason)})
         {:error, reason}
     end
+  end
+
+  defp empty_stream_acc, do: %{text: "", reasoning: "", tool_calls: %{}}
+
+  defp finish_stream(%{tool_calls: calls, text: text}) when map_size(calls) == 0,
+    do: {:ok, strip_thinking_tags(text)}
+
+  defp finish_stream(%{tool_calls: calls, text: text, reasoning: reasoning}) do
+    message =
+      %{
+        "content" => text,
+        "tool_calls" => calls |> Enum.sort_by(fn {index, _} -> index end) |> Enum.map(fn {_, call} -> call end)
+      }
+      |> then(fn m -> if reasoning == "", do: m, else: Map.put(m, "reasoning_content", reasoning) end)
+
+    OpenAICompatible.parse_chat_response(%{"choices" => [%{"message" => message, "finish_reason" => "tool_calls"}]})
   end
 
   defp parse_sse_chunks(chunk, callback, acc) do
@@ -609,19 +650,71 @@ defmodule Quicksilver.LlmEngine.Backends.LlamaCpp do
         "" -> :ok
         json_str ->
           case Jason.decode(json_str) do
-            {:ok, %{"choices" => [%{"delta" => %{"content" => token}} | _]}} when is_binary(token) ->
-              callback.(%{type: :text, text: token})
-              Process.put(acc, Process.get(acc, "") <> token)
+            {:ok, %{"choices" => [%{"delta" => delta} | _]}} -> apply_delta(delta, callback, acc)
             _ -> :ok
           end
       end
     end)
   end
 
+  defp apply_delta(delta, callback, acc) do
+    streamed = Process.get(acc)
+
+    streamed =
+      case delta["content"] do
+        token when is_binary(token) and token != "" ->
+          callback.(%{type: :text, text: token})
+          %{streamed | text: streamed.text <> token}
+
+        _ ->
+          streamed
+      end
+
+    streamed =
+      case delta["reasoning_content"] do
+        token when is_binary(token) -> %{streamed | reasoning: streamed.reasoning <> token}
+        _ -> streamed
+      end
+
+    streamed =
+      case delta["tool_calls"] do
+        [_ | _] = call_deltas -> Enum.reduce(call_deltas, streamed, &apply_tool_call_delta(&1, &2, callback))
+        _ -> streamed
+      end
+
+    Process.put(acc, streamed)
+  end
+
+  # The first delta for a call carries its id and name; later ones append
+  # argument fragments. Concatenating names also covers servers that split them.
+  defp apply_tool_call_delta(call_delta, streamed, callback) do
+    index = call_delta["index"] || 0
+    function = call_delta["function"] || %{}
+
+    existing =
+      Map.get(streamed.tool_calls, index, %{"id" => nil, "type" => "function", "function" => %{"name" => "", "arguments" => ""}})
+
+    call = %{
+      existing
+      | "id" => existing["id"] || call_delta["id"],
+        "function" => %{
+          "name" => existing["function"]["name"] <> (function["name"] || ""),
+          "arguments" => existing["function"]["arguments"] <> (function["arguments"] || "")
+        }
+    }
+
+    callback.(%{type: :tool_use, name: call["function"]["name"], partial_args: call["function"]["arguments"]})
+    %{streamed | tool_calls: Map.put(streamed.tool_calls, index, call)}
+  end
+
   # TODO: Preserve thinking content instead of discarding — see memory/future_work.md
+  # Qwen3.5 splits output: reasoning_content gets `<think>...`, content gets
+  # `...</think>\nAnswer`. Handle both full `<think>...</think>` blocks and an
+  # orphaned `</think>` whose opening tag went to the other field.
   defp strip_thinking_tags(text) do
     text
     |> String.replace(~r/<think>.*?<\/think>\s*/s, "")
+    |> String.replace(~r/^.*<\/think>\s*/s, "")
     |> String.trim()
   end
 
@@ -711,6 +804,8 @@ defmodule Quicksilver.LlmEngine.Backends.LlamaCpp do
 
     args = maybe_add_optional_arg(args, config, :mmproj_file, "--mmproj", config.model_path)
     args = maybe_add_optional_arg(args, config, :chat_template, "--chat-template")
+    args = maybe_add_perf_args(args, config)
+    args = maybe_add_optional_arg(args, config, :cache_ram, "--cache-ram")
     args = maybe_add_jinja(args, config)
 
     shell_cmd = "exec #{config.server_path} #{Enum.map_join(args, " ", &shell_quote/1)} > #{log_file} 2>&1"
@@ -736,6 +831,7 @@ defmodule Quicksilver.LlmEngine.Backends.LlamaCpp do
     case config[key] do
       nil -> args
       value ->
+        value = to_string(value)
         full_value = if prefix, do: prefix <> "/" <> value, else: value
         args ++ [flag, full_value]
     end
@@ -967,6 +1063,14 @@ defmodule Quicksilver.LlmEngine.Backends.LlamaCpp do
 
   defp load_config do
     Map.merge(@default_config, Map.new(Application.get_env(:quicksilver, __MODULE__) || []))
+  end
+
+  # Throughput/memory flags (parallel slots, KV-cache quantization, flash attention)
+  defp maybe_add_perf_args(args, config) do
+    args = maybe_add_optional_arg(args, config, :parallel, "--parallel")
+    args = maybe_add_optional_arg(args, config, :cache_type_k, "--cache-type-k")
+    args = maybe_add_optional_arg(args, config, :cache_type_v, "--cache-type-v")
+    if config[:flash_attn], do: args ++ ["--flash-attn", "on"], else: args
   end
 
   # Native tool calling needs the model's own chat template
