@@ -71,19 +71,32 @@ defmodule Quicksilver.Tools.Formatter do
   @doc """
   Convert tool info maps (from Registry.list_tools/0) to the OpenAI `tools`
   format used by `/v1/chat/completions`.
+
+  Entries already in OpenAI format (a `"type"`/`:type` key, e.g. built by a
+  caller) are passed through unchanged. A missing description becomes `""`
+  and the parameters schema is normalized to a JSON-schema object.
   """
   @spec to_openai_tools([map()]) :: [map()]
-  def to_openai_tools(tools) do
-    Enum.map(tools, fn tool ->
-      %{
-        type: "function",
-        function: %{
-          name: tool.name,
-          description: tool.description,
-          parameters: tool.parameters_schema
-        }
+  def to_openai_tools(tools), do: Enum.map(tools, &to_openai_tool/1)
+
+  @doc """
+  Alias of `to_openai_tools/1`, kept for callers written against that name.
+  """
+  @spec tools_to_openai_format([map()]) :: [map()]
+  def tools_to_openai_format(tools), do: to_openai_tools(tools)
+
+  defp to_openai_tool(%{"type" => _} = tool), do: tool
+  defp to_openai_tool(%{type: _} = tool), do: tool
+
+  defp to_openai_tool(%{name: name} = tool) do
+    %{
+      type: "function",
+      function: %{
+        name: name,
+        description: tool[:description] || "",
+        parameters: normalize_schema(tool[:parameters_schema])
       }
-    end)
+    }
   end
 
   @doc """
@@ -210,6 +223,12 @@ defmodule Quicksilver.Tools.Formatter do
         find_closing_brace(rest, depth, acc <> <<char::utf8>>)
     end
   end
+
+  # Tool APIs require an object schema; tolerate tools that omit it or its type
+  defp normalize_schema(nil), do: %{type: "object", properties: %{}}
+  defp normalize_schema(%{type: _} = schema), do: schema
+  defp normalize_schema(%{"type" => _} = schema), do: schema
+  defp normalize_schema(schema) when is_map(schema), do: Map.put(schema, :type, "object")
 
   @doc """
   Format tool result for inclusion in conversation history.

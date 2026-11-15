@@ -56,6 +56,26 @@ defmodule Quicksilver.SessionReaperTest do
     refute MapSet.member?(SessionReaper.list_active(), os_pid)
   end
 
+  test "a kind-tagged registration is still killed when its owner exits" do
+    {owner, os_pid} = start_owned_sleep()
+    SessionReaper.register(os_pid, :server, owner)
+    assert MapSet.member?(SessionReaper.list_active(), os_pid)
+
+    send(owner, :exit)
+    assert eventually_dead?(os_pid)
+  end
+
+  test "summary/0 counts tracked sessions by kind" do
+    {owner, os_pid} = start_owned_sleep()
+    on_exit(fn -> System.cmd("kill", ["#{os_pid}"], stderr_to_stdout: true) end)
+
+    SessionReaper.register(os_pid, :print, owner)
+    assert SessionReaper.summary()[:print] >= 1
+
+    SessionReaper.deregister(os_pid)
+    send(owner, :exit)
+  end
+
   test "kill/1 stops a process immediately" do
     {owner, os_pid} = start_owned_sleep()
     SessionReaper.register(os_pid, owner)

@@ -3,17 +3,24 @@ defmodule Quicksilver.SessionReaper do
   Makes sure headless `claude` processes spawned by Quicksilver don't outlive
   the Elixir process that started them.
 
-  `ClaudeCli` registers each CLI process together with the process that owns
-  it (the one reading its output). If the owner exits without deregistering -
+  Backends register each CLI process together with the process that owns it
+  (the one reading its output). If the owner exits without deregistering -
   e.g. its task was killed by a per-iteration timeout - the reaper kills the
   CLI process. Anything still registered is killed when the reaper shuts down.
 
   Only registered processes are ever touched, so other Claude Code sessions on
   the machine (IDE, desktop app, other scripts) are left alone.
+
+  Each registered PID is tagged with a kind:
+  - `:print` — one-shot `claude -p` process (ClaudeCli backend)
+  - `:server` — persistent pooled process (ClaudeCliServer backend)
+  - `:unknown` — callers that don't specify a kind
   """
 
   use GenServer
   require Logger
+
+  @kinds [:print, :server, :unknown]
 
   # --- Public API ---
 
@@ -22,10 +29,23 @@ defmodule Quicksilver.SessionReaper do
   end
 
   @doc """
-  Track `os_pid`, killing it if `owner` exits before `deregister/1`.
+  Track `os_pid`, killing it if its owner exits before `deregister/1`.
+
+  Accepts `register(os_pid)`, `register(os_pid, owner_pid)`,
+  `register(os_pid, kind)` or `register(os_pid, kind, owner_pid)`.
+  The owner defaults to the calling process, the kind to `:unknown`.
   """
-  def register(os_pid, owner \\ self()) when is_integer(os_pid) and is_pid(owner) do
-    GenServer.cast(__MODULE__, {:register, os_pid, owner})
+  def register(os_pid) when is_integer(os_pid), do: register(os_pid, :unknown, self())
+
+  def register(os_pid, owner) when is_integer(os_pid) and is_pid(owner),
+    do: register(os_pid, :unknown, owner)
+
+  def register(os_pid, kind) when is_integer(os_pid) and kind in @kinds,
+    do: register(os_pid, kind, self())
+
+  def register(os_pid, kind, owner)
+      when is_integer(os_pid) and kind in @kinds and is_pid(owner) do
+    GenServer.cast(__MODULE__, {:register, os_pid, kind, owner})
   end
 
   @doc """
@@ -42,8 +62,18 @@ defmodule Quicksilver.SessionReaper do
     GenServer.cast(__MODULE__, {:kill, os_pid})
   end
 
+  @doc """
+  Returns the set of tracked OS PIDs.
+  """
   def list_active do
     GenServer.call(__MODULE__, :list_active)
+  end
+
+  @doc """
+  Returns a count of tracked sessions by kind, e.g. `%{print: 1, server: 3}`.
+  """
+  def summary do
+    GenServer.call(__MODULE__, :summary)
   end
 
   # --- Callbacks ---
@@ -56,10 +86,10 @@ defmodule Quicksilver.SessionReaper do
   end
 
   @impl true
-  def handle_cast({:register, os_pid, owner}, state) do
-    Logger.debug("SessionReaper: registered PID #{os_pid}")
+  def handle_cast({:register, os_pid, kind, owner}, state) do
+    Logger.debug("SessionReaper: registered #{kind} PID #{os_pid}")
     ref = Process.monitor(owner)
-    {:noreply, put_in(state, [:active, os_pid], ref)}
+    {:noreply, put_in(state, [:active, os_pid], %{ref: ref, kind: kind})}
   end
 
   def handle_cast({:deregister, os_pid}, state) do
@@ -77,11 +107,20 @@ defmodule Quicksilver.SessionReaper do
     {:reply, state.active |> Map.keys() |> MapSet.new(), state}
   end
 
+  def handle_call(:summary, _from, state) do
+    summary =
+      state.active
+      |> Enum.group_by(fn {_os_pid, %{kind: kind}} -> kind end)
+      |> Map.new(fn {kind, entries} -> {kind, length(entries)} end)
+
+    {:reply, summary, state}
+  end
+
   @impl true
   def handle_info({:DOWN, ref, :process, _owner, _reason}, state) do
-    case Enum.find(state.active, fn {_os_pid, r} -> r == ref end) do
-      {os_pid, _ref} ->
-        Logger.warning("SessionReaper: owner of claude PID #{os_pid} exited, killing it")
+    case Enum.find(state.active, fn {_os_pid, entry} -> entry.ref == ref end) do
+      {os_pid, %{kind: kind}} ->
+        Logger.warning("SessionReaper: owner of #{kind} claude PID #{os_pid} exited, killing it")
         kill_os_process(os_pid)
         {:noreply, %{state | active: Map.delete(state.active, os_pid)}}
 
@@ -104,7 +143,7 @@ defmodule Quicksilver.SessionReaper do
       {nil, _} ->
         state
 
-      {ref, active} ->
+      {%{ref: ref}, active} ->
         Process.demonitor(ref, [:flush])
         %{state | active: active}
     end
