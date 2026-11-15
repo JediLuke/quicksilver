@@ -14,6 +14,8 @@ defmodule Quicksilver.LlmEngine.Backends.ClaudeCliServer.Worker do
 
   @request_timeout 600_000
 
+  @max_rate_limit_retries 5
+
   defstruct [
     :port,
     :os_pid,
@@ -21,6 +23,8 @@ defmodule Quicksilver.LlmEngine.Backends.ClaudeCliServer.Worker do
     buffer: "",
     status: :starting,
     pending: nil,
+    last_message: nil,        # {encoded_message, prompt} — for re-send after rate limit
+    rate_limit_retries: 0,    # count of consecutive rate limit retries
     options: []
   ]
 
@@ -100,7 +104,8 @@ defmodule Quicksilver.LlmEngine.Backends.ClaudeCliServer.Worker do
 
         state = %{state |
           status: :busy,
-          pending: {from, timer, stream_callback, ""}
+          pending: {from, timer, stream_callback, ""},
+          last_message: {message, prompt}
         }
 
         {:noreply, state}
@@ -125,6 +130,32 @@ defmodule Quicksilver.LlmEngine.Backends.ClaudeCliServer.Worker do
       {:error, reason} ->
         Logger.error("Worker #{inspect(state.worker_id)}: failed to start claude process: #{inspect(reason)}")
         {:stop, {:shutdown, reason}, %{state | status: :dead}}
+    end
+  end
+
+  # Re-send after rate limit — the previous result was truncated, so we
+  # send the same message again on the same worker/session.
+  def handle_info(:retry_after_rate_limit, state) do
+    case state.last_message do
+      {encoded_message, _prompt} ->
+        Logger.info("Worker #{inspect(state.worker_id)}: retrying after rate limit")
+        forward_to_callback(state, %{type: :system, text: "Retrying after rate limit..."})
+
+        try do
+          Port.command(state.port, [encoded_message, "\n"])
+          state = state
+          |> Map.delete(:rate_limited)
+          {:noreply, state}
+        rescue
+          ArgumentError ->
+            Logger.error("Worker #{inspect(state.worker_id)}: port closed during rate limit retry")
+            reply_pending(state, {:error, :port_closed_during_retry})
+            {:noreply, %{state | status: :dead}}
+        end
+
+      nil ->
+        Logger.warning("Worker #{inspect(state.worker_id)}: retry_after_rate_limit but no last_message")
+        {:noreply, Map.delete(state, :rate_limited)}
     end
   end
 
@@ -211,11 +242,22 @@ defmodule Quicksilver.LlmEngine.Backends.ClaudeCliServer.Worker do
         args = build_cli_args(opts)
         shell_cmd = "#{claude_path} #{Enum.map_join(args, " ", &shell_escape/1)}"
 
+        # Suppress CLAUDECODE/CLAUDE_CODE_ENTRYPOINT to avoid nesting issues.
+        # Also suppress ANTHROPIC_API_KEY — if set in the parent BEAM env
+        # (which it IS when the Anthropic direct-API backend is configured),
+        # Claude CLI silently switches from subscription billing to API-key
+        # billing. Every Plan/Act/phase-summary call would then bill per-token
+        # at Sonnet rates through the API, bypassing the Max-plan subscription.
+        # Scrubbing here forces Claude CLI back to subscription auth.
+        #
+        # All other env vars (MCP port vars etc.) are still inherited.
+        # Erlang's :env option only overrides specified vars, doesn't replace the env.
         port_opts = [
           :binary, :exit_status, :stderr_to_stdout,
           env: [
             {~c"CLAUDECODE", false},
-            {~c"CLAUDE_CODE_ENTRYPOINT", false}
+            {~c"CLAUDE_CODE_ENTRYPOINT", false},
+            {~c"ANTHROPIC_API_KEY", false}
           ]
         ]
 
@@ -290,10 +332,17 @@ defmodule Quicksilver.LlmEngine.Backends.ClaudeCliServer.Worker do
     result_text = event["result"] || ""
     session_id = event["session_id"]
 
-    Logger.info("Worker #{inspect(state.worker_id)}: got result (session=#{session_id || "nil"})")
-    forward_to_callback(state, %{type: :complete, result: result_text, session_id: session_id})
-    reply_pending(state, {:ok, result_text, session_id})
-    |> Map.put(:status, :ready)
+    if Map.get(state, :rate_limited) do
+      # Ignore truncated result after rate limit — we'll re-send the message
+      Logger.info("Worker #{inspect(state.worker_id)}: ignoring truncated result after rate limit")
+      state
+    else
+      Logger.info("Worker #{inspect(state.worker_id)}: got result (session=#{session_id || "nil"})")
+      forward_to_callback(state, %{type: :complete, result: result_text, session_id: session_id})
+      reply_pending(state, {:ok, result_text, session_id})
+      |> Map.put(:status, :ready)
+      |> Map.put(:rate_limit_retries, 0)
+    end
   end
 
   defp handle_event(%{"type" => "assistant", "message" => %{"content" => content}} = _event, state)
@@ -326,6 +375,46 @@ defmodule Quicksilver.LlmEngine.Backends.ClaudeCliServer.Worker do
     session_id = event["session_id"]
     Logger.info("Worker #{inspect(state.worker_id)}: init event (session=#{session_id || "nil"})")
     state
+  end
+
+  defp handle_event(%{"type" => "rate_limit_event"} = event, state) do
+    resets_at = get_in(event, ["rate_limit_info", "resets_at"])
+    retries = state.rate_limit_retries + 1
+
+    if retries > @max_rate_limit_retries do
+      Logger.error("Worker #{inspect(state.worker_id)}: rate limited #{retries} times — giving up")
+      forward_to_callback(state, %{type: :error, message: "Rate limited #{retries} times — giving up"})
+      reply_pending(state, {:error, {:rate_limited, resets_at}})
+      |> Map.put(:status, :ready)
+      |> Map.put(:rate_limit_retries, 0)
+      |> Map.delete(:rate_limited)
+    else
+      # Backoff: first 3 retries use the reset time (or 5s min), then exponential
+      delay_ms = if retries <= 3 do
+        case resets_at do
+          ts when is_binary(ts) ->
+            case DateTime.from_iso8601(ts) do
+              {:ok, reset_dt, _} ->
+                diff = DateTime.diff(reset_dt, DateTime.utc_now(), :millisecond)
+                max(diff + 1000, 5000)
+              _ -> 5000
+            end
+          _ -> 5000
+        end
+      else
+        # Exponential: 10s, 30s for retries 4-5
+        round(5000 * :math.pow(2, retries - 3))
+      end
+
+      Logger.warning("Worker #{inspect(state.worker_id)}: rate limited (attempt #{retries}/#{@max_rate_limit_retries}), retrying in #{div(delay_ms, 1000)}s")
+      forward_to_callback(state, %{type: :error, message: "Rate limited — retrying in #{div(delay_ms, 1000)}s (#{retries}/#{@max_rate_limit_retries})"})
+
+      Process.send_after(self(), :retry_after_rate_limit, delay_ms)
+
+      state
+      |> Map.put(:rate_limited, true)
+      |> Map.put(:rate_limit_retries, retries)
+    end
   end
 
   defp handle_event(%{"type" => "system"} = event, state) do

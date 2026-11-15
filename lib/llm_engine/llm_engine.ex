@@ -10,6 +10,7 @@ defmodule Quicksilver.LlmEngine do
     llama_cpp: Quicksilver.LlmEngine.Backends.LlamaCpp,
     openai: Quicksilver.LlmEngine.Backends.OpenAI,
     anthropic: Quicksilver.LlmEngine.Backends.Anthropic,
+    mistral: Quicksilver.LlmEngine.Backends.Mistral,
     claude_cli: Quicksilver.LlmEngine.Backends.ClaudeCli,
     claude_cli_server: Quicksilver.LlmEngine.Backends.ClaudeCliServer
   }
@@ -19,7 +20,8 @@ defmodule Quicksilver.LlmEngine do
     claude_cli: "Claude CLI",
     claude_cli_server: "Claude CLI (Pooled)",
     openai: "OpenAI",
-    anthropic: "Anthropic API"
+    anthropic: "Anthropic API",
+    mistral: "Mistral"
   }
 
   def available_backends, do: Map.keys(@backends)

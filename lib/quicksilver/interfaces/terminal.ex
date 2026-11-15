@@ -56,6 +56,7 @@ defmodule Quicksilver.Interfaces.Terminal do
 
   defp print_welcome(ctx) do
     tools_info = case ctx.tools do
+      nil -> "none"
       :none -> "none"
       :all -> "#{length(Quicksilver.Tools.list_tools())} (all)"
       list when is_list(list) -> "#{length(list)} (#{Enum.join(list, ", ")})"
@@ -103,6 +104,20 @@ defmodule Quicksilver.Interfaces.Terminal do
         show_tools()
         loop(state)
 
+      {:command, :compact} ->
+        IO.puts("\nCompacting conversation history...")
+        case Conversation.compact(state.context) do
+          {:ok, compacted_ctx} ->
+            old_count = length(Conversation.history(state.context))
+            new_count = length(Conversation.history(compacted_ctx))
+            IO.puts("Compacted: #{old_count} messages → #{new_count} (summary)\n")
+            loop(%{state | context: compacted_ctx})
+
+          {:error, reason} ->
+            IO.puts("Compaction failed: #{reason}\n")
+            loop(state)
+        end
+
       {:message, ""} ->
         loop(state)
 
@@ -118,6 +133,7 @@ defmodule Quicksilver.Interfaces.Terminal do
   defp parse_command("clear"), do: {:command, :clear}
   defp parse_command("history"), do: {:command, :history}
   defp parse_command("tools"), do: {:command, :tools}
+  defp parse_command("compact"), do: {:command, :compact}
   defp parse_command(text), do: {:message, text}
 
   defp show_help do
@@ -128,6 +144,7 @@ defmodule Quicksilver.Interfaces.Terminal do
     help                - Show this help
     exit/quit           - Exit chat
     clear               - Clear conversation history
+    compact             - Summarize and compact conversation history
     history             - Show conversation history
     tools               - Show available tools
 

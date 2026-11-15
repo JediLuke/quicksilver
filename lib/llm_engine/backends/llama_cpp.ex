@@ -671,12 +671,21 @@ defmodule Quicksilver.LlmEngine.Backends.LlamaCpp do
   end
 
   defp build_payload(messages, options) do
+    # Defaults are intentionally generic. Model-specific sampling values
+    # (e.g. Gemma 4: temp 1.0, top_p 0.95, top_k 64) belong on the call
+    # site — the agent / worker profile knows which model it's targeting.
+    # `top_k` is included unconditionally because llama.cpp accepts it; if
+    # caller doesn't specify, omit by passing 0 or skip it.
     payload = %{
       "messages" => Enum.map(messages, &encode_message/1),
       "temperature" => Keyword.get(options, :temperature, 0.7),
       "top_p" => Keyword.get(options, :top_p, 0.8),
       "max_tokens" => Keyword.get(options, :max_tokens, 4096)
     }
+    payload = case Keyword.get(options, :top_k) do
+      k when is_integer(k) -> Map.put(payload, "top_k", k)
+      _ -> payload
+    end
 
     # Add native tool calling if tools are provided
     case Keyword.get(options, :tools) do
