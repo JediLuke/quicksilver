@@ -96,7 +96,12 @@ defmodule Quicksilver.LlmEngine.Backends.ClaudeCli do
           :binary, :exit_status, :stderr_to_stdout,
           env: [
             {~c"CLAUDECODE", false},
-            {~c"CLAUDE_CODE_ENTRYPOINT", false}
+            {~c"CLAUDE_CODE_ENTRYPOINT", false},
+            # Scrub ANTHROPIC_API_KEY from subprocess env so Claude CLI uses
+            # subscription billing (Max plan) rather than API-key billing.
+            # The BEAM may have this var set for the Anthropic direct-API
+            # backend; we DON'T want it inherited by Claude CLI subprocesses.
+            {~c"ANTHROPIC_API_KEY", false}
           ]
         ])
 

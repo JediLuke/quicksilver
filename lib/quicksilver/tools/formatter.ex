@@ -175,6 +175,35 @@ defmodule Quicksilver.Tools.Formatter do
   end
 
   @doc """
+  Convert Registry tool info maps to OpenAI-compatible tools format.
+
+  Used by backends that support native tool calling (llama_cpp, openai)
+  via the /v1/chat/completions API.
+  """
+  @spec tools_to_openai_format([map()]) :: [map()]
+  def tools_to_openai_format(tools) do
+    Enum.map(tools, fn tool ->
+      %{
+        "type" => "function",
+        "function" => %{
+          "name" => tool.name,
+          "description" => tool.description || "",
+          "parameters" => normalize_schema(tool.parameters_schema)
+        }
+      }
+    end)
+  end
+
+  defp normalize_schema(nil), do: %{"type" => "object", "properties" => %{}}
+  defp normalize_schema(schema) when is_map(schema) do
+    schema
+    |> Map.new(fn {k, v} -> {to_string(k), v} end)
+    |> then(fn s ->
+      if Map.has_key?(s, "type"), do: s, else: Map.put(s, "type", "object")
+    end)
+  end
+
+  @doc """
   Format tool result for inclusion in conversation history.
   """
   @spec format_tool_result(String.t(), String.t() | map()) :: String.t()

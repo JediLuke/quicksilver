@@ -138,7 +138,7 @@ defmodule Quicksilver.LlmEngine.Backends.ClaudeCliServer do
   ## Internal
 
   # Reuse existing checkout from backend_state, or get a new one from the pool
-  defp ensure_checked_out(%{worker_pid: pid, checkout_ref: ref} = state) do
+  defp ensure_checked_out(%{worker_pid: pid, checkout_ref: ref} = state) when is_pid(pid) do
     # Verify the worker is still alive
     if Process.alive?(pid) do
       {:ok, pid, ref, state}
@@ -155,7 +155,18 @@ defmodule Quicksilver.LlmEngine.Backends.ClaudeCliServer do
   defp get_fresh_checkout(state) do
     checkout_opts = Map.get(state, :checkout_opts, [])
     case Pool.checkout(checkout_opts) do
-      {:ok, ref, pid} ->
+      {:ok, ref, :warming} ->
+        receive do
+          {:pool_worker_ready, ^ref, pid} ->
+            new_state = state
+              |> Map.put(:worker_pid, pid)
+              |> Map.put(:checkout_ref, ref)
+            {:ok, pid, ref, new_state}
+        after
+          30_000 -> {:error, :checkout_timeout}
+        end
+
+      {:ok, ref, pid} when is_pid(pid) ->
         new_state = state
           |> Map.put(:worker_pid, pid)
           |> Map.put(:checkout_ref, ref)
