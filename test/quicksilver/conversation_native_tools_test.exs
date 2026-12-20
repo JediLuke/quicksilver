@@ -58,6 +58,24 @@ defmodule Quicksilver.ConversationNativeToolsTest do
            ] = Conversation.history(updated)
   end
 
+  test "reports each tool call and its result to the stream callback" do
+    test_pid = self()
+
+    ctx =
+      Conversation.new(
+        tools: ["list_files"],
+        workspace_root: File.cwd!(),
+        backend: OneCallBackend,
+        stream_callback: fn event -> send(test_pid, {:event, event}) end
+      )
+
+    assert {:ok, _, _} = Conversation.send(ctx, "what's in lib?")
+
+    assert_received {:event, %{type: :tool_call, id: "call_1", name: "list_files", args: %{"directory" => "lib"}}}
+    assert_received {:event, %{type: :tool_result, id: "call_1", name: "list_files", ok: true, content: content}}
+    assert content =~ "quicksilver.ex"
+  end
+
   test "answers a repeated call with a nudge as that call's result" do
     ctx = Conversation.new(tools: ["list_files"], workspace_root: File.cwd!(), backend: LoopingBackend, max_iterations: 6)
 

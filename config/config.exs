@@ -1,8 +1,8 @@
 import Config
 
 # Backend used by Quicksilver.ask/2, new conversations and the terminal:
-# llama_cpp | openai_compatible | openai | anthropic | mistral | claude_cli |
-# claude_cli_server.
+# llama_cpp | openai_compatible | openai | anthropic | mistral | scx |
+# claude_cli | claude_cli_server.
 # Override per run: QUICKSILVER_BACKEND=claude_cli mix run start_chat.exs
 config :quicksilver, backend: System.get_env("QUICKSILVER_BACKEND", "llama_cpp")
 
@@ -63,13 +63,19 @@ config :quicksilver, Quicksilver.LlmEngine.Backends.OpenAI,
   api_key: System.get_env("OPENAI_API_KEY"),
   model: "gpt-4o"
 
+# Claude API (Messages API). Credentials, first match wins: api_key in
+# config/dev.secret.exs, $ANTHROPIC_API_KEY, $ANTHROPIC_AUTH_TOKEN, then an
+# `ant auth login` profile. Check with: mix run scripts/smoke.exs anthropic
 config :quicksilver, Quicksilver.LlmEngine.Backends.Anthropic,
-  api_key: System.get_env("ANTHROPIC_API_KEY"),
   # Default to Haiku 4.5 for cost safety. Callers that actually need Sonnet/Opus
   # pass `model:` explicitly. Override via ANTHROPIC_MODEL env var if needed.
-  # Haiku 4.5: $1/MTok input, $5/MTok output — ~$0.00014 per sanity check.
-  # Sonnet 4.6: $3 / $15 — ~3x more. Opus 4.7: $15 / $75 — ~15x more.
-  model: System.get_env("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001")
+  # Per MTok, input / output: Haiku 4.5 $1 / $5, Haiku 5.5 $0.10 / $0.50,
+  # Sonnet 5.5 $2 / $10, Opus 5.5 $4 / $20.
+  model: System.get_env("ANTHROPIC_MODEL", "claude-haiku-4-5"),
+  # low | medium | high | xhigh | max - unset uses the model's default.
+  # Haiku 4.5 doesn't take it; Opus 5.5 defaults to medium.
+  effort: System.get_env("ANTHROPIC_EFFORT"),
+  max_tokens: 16_000
 
 config :quicksilver, Quicksilver.LlmEngine.Backends.Mistral,
   api_key: System.get_env("MISTRAL_API_KEY"),
@@ -80,6 +86,19 @@ config :quicksilver, Quicksilver.LlmEngine.Backends.Mistral,
   # Magistral-medium: reasoning model, higher cost, use for hard planning.
   # Override via MISTRAL_MODEL env var.
   model: System.get_env("MISTRAL_MODEL", "mistral-medium-latest")
+
+# Chat transcripts, saved as Markdown while the session runs (one file per
+# session). Set enabled: false to turn them off.
+config :quicksilver, :transcripts,
+  enabled: true,
+  dir: "~/.local/share/quicksilver/transcripts"
+
+# SCX (Southern Cross AI) - OpenAI-compatible, hosted in Australia.
+# Key from platform.scx.ai: export SCX_API_KEY or set api_key in
+# config/dev.secret.exs. List model IDs with: mix run scripts/smoke.exs scx
+config :quicksilver, Quicksilver.LlmEngine.Backends.Scx,
+  api_key_env: "SCX_API_KEY",
+  model: System.get_env("SCX_MODEL", "GLM-5.3-Flash")
 
 # Claude CLI Server Pool — persistent pre-warmed claude processes
 config :quicksilver, Quicksilver.LlmEngine.Backends.ClaudeCliServer,

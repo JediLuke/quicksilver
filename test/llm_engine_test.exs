@@ -28,7 +28,8 @@ defmodule Quicksilver.LlmEngineTest do
     test "is true for chat-completions backends and false for the others" do
       assert LlmEngine.native_tools?(:openai_compatible)
       assert LlmEngine.native_tools?(:openai)
-      refute LlmEngine.native_tools?(:anthropic)
+      assert LlmEngine.native_tools?(:scx)
+      assert LlmEngine.native_tools?(:anthropic)
       refute LlmEngine.native_tools?(:claude_cli)
     end
 

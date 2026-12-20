@@ -27,3 +27,8 @@ quicksilver-*.tar
 
 # Secret config (API keys)
 config/*.secret.exs
+scx-key.txt
+!config/dev.secret.example.exs
+
+# Backups created by write tools before destructive edits
+*.backup.*

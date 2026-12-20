@@ -86,9 +86,12 @@ defmodule Quicksilver.Mcp.Client do
 
     env_charlist = Enum.map(env, fn {k, v} -> {String.to_charlist(k), String.to_charlist(v)} end)
 
+    # stderr joins stdout: its non-JSON lines are logged, not written over
+    # the user's terminal (which would corrupt a full-screen UI)
     port_opts = [
       :binary,
       :exit_status,
+      :stderr_to_stdout,
       {:line, 1_048_576},
       {:args, args},
       {:env, env_charlist}

@@ -53,6 +53,7 @@ defmodule Quicksilver.Conversation do
             project_instructions: nil,
             tools: :none,
             backend: :llama_cpp,
+            model: nil,
             backend_state: %{},
             workspace_root: nil,
             max_iterations: 50,
@@ -70,6 +71,7 @@ defmodule Quicksilver.Conversation do
           project_instructions: String.t() | nil,
           tools: :none | :all | [String.t()],
           backend: atom(),
+          model: String.t() | nil,
           backend_state: map(),
           workspace_root: String.t() | nil,
           max_iterations: pos_integer(),
@@ -88,13 +90,18 @@ defmodule Quicksilver.Conversation do
   - `:system_prompt` - System prompt prepended to every LLM call (default: nil)
   - `:tools` - `:none` (bare chat), `:all`, or list of tool name strings (default: `:none`)
   - `:backend` - Backend key atom or module (default: `Quicksilver.LlmEngine.default_backend/0`)
+  - `:model` - Model ID for the backend (default: nil, the backend's configured model)
   - `:backend_state` - Initial backend state map (default: `%{}`)
   - `:workspace_root` - Base directory for file operations (default: nil)
   - `:max_iterations` - Max tool-calling iterations per send (default: 50)
   - `:per_iteration_timeout` - Timeout per LLM call in ms (default: 300_000)
   - `:approve` - Approval callback `fn(action_type, details) -> :approved | :rejected | :quit_session` (default: nil, auto-approves all)
   - `:history` - Initial message history (default: [])
-  - `:stream_callback` - fn receiving stream events (`:text`, `:tool_use`, `:context_info`, `:compacting`, ...)
+  - `:stream_callback` - fn receiving progress events, each a map with a `:type`:
+    `:text` (streamed tokens, from backends that stream), `:assistant_text`
+    (text sent alongside tool calls), `:tool_call` (`:id`, `:name`, `:args`,
+    before a tool runs), `:tool_result` (`:id`, `:name`, `:ok`, `:content`),
+    `:context_info`, `:compacting`
   - `:project_instructions` - Text re-injected into history after compaction (default: nil)
   - `:max_context_chars` - History budget; old tool results are pruned above 60% of it
     and the history is auto-compacted above 80% (default: #{@default_max_context_chars})
@@ -107,6 +114,7 @@ defmodule Quicksilver.Conversation do
       project_instructions: Keyword.get(opts, :project_instructions),
       tools: Keyword.get(opts, :tools, :none),
       backend: Keyword.get_lazy(opts, :backend, &Quicksilver.LlmEngine.default_backend/0),
+      model: Keyword.get(opts, :model),
       backend_state: Keyword.get(opts, :backend_state, %{}),
       workspace_root: Keyword.get(opts, :workspace_root),
       max_iterations: Keyword.get(opts, :max_iterations, 50),
@@ -180,6 +188,17 @@ defmodule Quicksilver.Conversation do
         {:error, reason}
     end
   end
+
+  @doc """
+  Switch the backend and model the rest of the conversation runs on. The
+  history is kept; backend state (e.g. a Claude CLI session) is dropped when
+  the backend changes. `model` nil means the backend's configured model.
+  """
+  @spec set_model(t(), atom(), String.t() | nil) :: t()
+  def set_model(%__MODULE__{backend: backend} = ctx, backend, model), do: %{ctx | model: model}
+
+  def set_model(%__MODULE__{} = ctx, backend, model),
+    do: %{ctx | backend: backend, model: model, backend_state: %{}}
 
   @doc """
   Return the message history.
@@ -274,7 +293,7 @@ defmodule Quicksilver.Conversation do
     messages = [%{role: "user", content: prompt}]
 
     # Not streamed: the summary is internal, not part of the visible reply
-    llm_opts = [backend: ctx.backend, timeout: ctx.per_iteration_timeout]
+    llm_opts = [backend: ctx.backend, timeout: ctx.per_iteration_timeout] |> put_model(ctx)
 
     task = Task.async(fn ->
       LlmEngine.complete_with_state(messages, ctx.backend_state, llm_opts)
@@ -412,6 +431,11 @@ defmodule Quicksilver.Conversation do
   # call (matched by tool_call_id) - the API requires a result for every call,
   # so loop nudges and argument errors are sent as that call's result.
   defp handle_native_tool_calls(ctx, calls, assistant_message, history, tool_context, iterations_left, iteration, recent_calls) do
+    case assistant_message[:content] do
+      text when is_binary(text) and text != "" -> emit(ctx, %{type: :assistant_text, text: text})
+      _ -> :ok
+    end
+
     {history, ctx, recent_calls} =
       Enum.reduce(calls, {history ++ [assistant_message], ctx, recent_calls}, fn call, {acc, ctx, recent} ->
         {content, ctx, recent} = run_native_call(ctx, call, tool_context, recent)
@@ -421,12 +445,15 @@ defmodule Quicksilver.Conversation do
     iterate(ctx, history, tool_context, iterations_left - 1, iteration + 1, recent_calls)
   end
 
-  defp run_native_call(ctx, %{name: name, arguments: {:error, reason}}, _tool_context, recent_calls) do
+  defp run_native_call(ctx, %{id: id, name: name, arguments: {:error, reason}}, _tool_context, recent_calls) do
     Logger.warning("Tool call #{name} had invalid arguments: #{reason}")
-    {Formatter.format_tool_result(name, {:error, reason}), ctx, recent_calls}
+    content = Formatter.format_tool_result(name, {:error, reason})
+    emit(ctx, %{type: :tool_call, id: id, name: name, args: %{}})
+    emit(ctx, %{type: :tool_result, id: id, name: name, ok: false, content: content})
+    {content, ctx, recent_calls}
   end
 
-  defp run_native_call(ctx, %{name: name, arguments: {:ok, args}}, tool_context, recent_calls) do
+  defp run_native_call(ctx, %{id: id, name: name, arguments: {:ok, args}}, tool_context, recent_calls) do
     Logger.info("Tool call: #{name} with args: #{inspect(args)}")
 
     call_signature = {name, args}
@@ -436,7 +463,7 @@ defmodule Quicksilver.Conversation do
       Logger.warning("Loop detected: #{name} called #{duplicate_count + 1} times with same args, nudging model")
       {duplicate_call_nudge(name, duplicate_count), ctx, []}
     else
-      {content, ctx} = run_tool(ctx, name, args, tool_context)
+      {content, ctx} = run_tool(ctx, name, args, tool_context, id)
       {content, ctx, Enum.take([call_signature | recent_calls], 10)}
     end
   end
@@ -447,21 +474,28 @@ defmodule Quicksilver.Conversation do
 
   # Execute a tool and format its result for the history. Images go to
   # pending_images and are attached to the next request.
-  defp run_tool(ctx, tool_name, args, tool_context) do
+  defp run_tool(ctx, tool_name, args, tool_context, call_id \\ nil) do
+    emit(ctx, %{type: :tool_call, id: call_id, name: tool_name, args: args})
+    {content, ctx, ok} = execute_tool(ctx, tool_name, args, tool_context)
+    emit(ctx, %{type: :tool_result, id: call_id, name: tool_name, ok: ok, content: content})
+    {content, ctx}
+  end
+
+  defp execute_tool(ctx, tool_name, args, tool_context) do
     case Registry.execute_tool(tool_name, args, tool_context) do
       {:ok, {:image, mime, base64, path}} ->
         Logger.debug("Tool returned image: #{Path.basename(path)}")
         image_block = %{type: "image_url", image_url: %{url: "data:#{mime};base64,#{base64}"}}
         ctx = %{ctx | pending_images: ctx.pending_images ++ [image_block]}
-        {"Tool '#{tool_name}' returned:\n[Image loaded: #{Path.basename(path)}]", ctx}
+        {"Tool '#{tool_name}' returned:\n[Image loaded: #{Path.basename(path)}]", ctx, true}
 
       {:ok, result} ->
         Logger.debug("Tool succeeded: #{String.slice(result, 0..200)}...")
-        {tool_name |> Formatter.format_tool_result(result) |> truncate_tool_result(tool_name), ctx}
+        {tool_name |> Formatter.format_tool_result(result) |> truncate_tool_result(tool_name), ctx, true}
 
       {:error, reason} ->
         Logger.warning("Tool failed: #{reason}")
-        {Formatter.format_tool_result(tool_name, {:error, reason}), ctx}
+        {Formatter.format_tool_result(tool_name, {:error, reason}), ctx, false}
     end
   end
 
@@ -489,11 +523,17 @@ defmodule Quicksilver.Conversation do
   end
 
   defp llm_opts(ctx) do
-    opts = [backend: ctx.backend, timeout: ctx.per_iteration_timeout]
+    opts = [backend: ctx.backend, timeout: ctx.per_iteration_timeout] |> put_model(ctx)
     if ctx.stream_callback, do: Keyword.put(opts, :stream_callback, ctx.stream_callback), else: opts
   end
 
+  defp put_model(opts, %{model: nil}), do: opts
+  defp put_model(opts, %{model: model}), do: Keyword.put(opts, :model, model)
+
   defp native_tools?(ctx), do: LlmEngine.native_tools?(ctx.backend)
+
+  defp emit(%{stream_callback: nil}, _event), do: :ok
+  defp emit(%{stream_callback: callback}, event), do: callback.(event)
 
   defp emit_context_info(%{stream_callback: nil}, _iteration, _prompt_chars, _estimated_tokens, _images), do: :ok
 

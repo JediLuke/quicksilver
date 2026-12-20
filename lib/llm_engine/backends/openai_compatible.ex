@@ -64,6 +64,21 @@ defmodule Quicksilver.LlmEngine.Backends.OpenAICompatible do
     end
   end
 
+  @doc "Model IDs from `GET <base_url>/models`."
+  def list_models, do: list_models(config())
+
+  @doc "Model IDs from `GET <base_url>/models`, for presets sharing this module."
+  def list_models(config) do
+    with {:ok, url} <- url(config, "/models"),
+         {:ok, headers} <- auth_headers(config) do
+      case Req.get(url, headers: headers, retry: false) do
+        {:ok, %{status: 200, body: %{"data" => data}}} -> {:ok, Enum.map(data, & &1["id"])}
+        {:ok, %{status: status, body: body}} -> {:error, {:http_status, status, body}}
+        {:error, reason} -> {:error, reason}
+      end
+    end
+  end
+
   @doc """
   Health check against `GET <base_url>/models`, for presets sharing this module.
   """
@@ -86,6 +101,9 @@ defmodule Quicksilver.LlmEngine.Backends.OpenAICompatible do
   `:top_p`, `:top_k` (llama.cpp and some other servers accept it).
   """
   def build_chat_payload(config, messages, options) do
+    # Claude's raw content blocks (see Backends.Anthropic) mean nothing here
+    messages = Enum.map(messages, &Map.delete(&1, :anthropic_content))
+
     messages =
       if Map.get(config, :send_reasoning, false),
         do: messages,
