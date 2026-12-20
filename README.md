@@ -1,245 +1,314 @@
 # Quicksilver
 
-🧪 Quicksilver – The Alchemical Agentic Framework for Elixir
+Quicksilver does two things:
 
-Quicksilver is an Elixir-native AI sidekick framework for building intelligent, modular agents powered by local and remote LLMs. Designed for hackers, researchers, and builders, Quicksilver lets you:
+1. **LLM Engine** — a backend-agnostic Elixir interface for calling LLMs
+2. **Conversation** — a struct that accumulates context across chained interactions
 
-⚡ Run interchangeable agents with distinct personalities and goals
-🧠 Plug into any LLM backend (e.g. llama.cpp, OpenAI, Together.ai)
-🔮 Craft tools and memory systems your agents can use to reason and act
-🚀 Harness Elixir's concurrency to orchestrate many agents at once
-🦾 Stay in control — run powerful open models on your own GPU
+Together they give you something like a local Claude Code / Open Code experience: multi-turn conversations where context compounds, with optional tool-calling that lets the LLM read files, search code, and edit your project.
 
-Whether you're creating an autonomous research assistant, a conversational sidekick, or a multi-agent system, Quicksilver is your spellbook for building agentic intelligence in Elixir.
+## The Two Ideas
+
+### Idea 1: LLM Engine — One Interface, Any Backend
+
+`Quicksilver.LlmEngine` provides a single function signature for LLM completions regardless of provider:
+
+```elixir
+# These all return {:ok, response} — same interface, different backends
+Quicksilver.LlmEngine.complete(messages, backend: :llama_cpp)
+Quicksilver.LlmEngine.complete(messages, backend: :openai)
+Quicksilver.LlmEngine.complete(messages, backend: :anthropic)
+Quicksilver.LlmEngine.complete(messages, backend: :claude_cli)
+```
+
+Under the hood, each backend implements the `Quicksilver.LlmEngine.Backend` behaviour:
+
+```elixir
+@callback complete(messages :: [message], options) :: {:ok, String.t()} | {:error, term}
+@callback health_check(options) :: :ok | {:error, term}
+
+# Optional — for backends that track state across calls (e.g. Claude CLI sessions)
+@callback complete_with_state(messages :: [message], state :: map(), options) ::
+            {:ok, String.t(), map()} | {:error, term}
+```
+
+Backends that ship with Quicksilver:
+
+| Key | Type | Notes |
+|-----|------|-------|
+| `:llama_cpp` | Local inference (GenServer) | Manages a local llama.cpp server process |
+| `:openai_compatible` | Any `/chat/completions` API (stateless) | OpenRouter, vLLM, Ollama, ... |
+| `:openai` | OpenAI API (stateless) | GPT-4o and compatible models |
+| `:scx` | SCX / Southern Cross AI (stateless) | OpenAI-compatible preset for api.scx.ai (GLM, Kimi, DeepSeek, ...) |
+| `:anthropic` | Claude API (stateless) | Messages API with native tool calling; key, `ANTHROPIC_AUTH_TOKEN` or `ant auth login` |
+| `:claude_cli` | Claude CLI (stateful) | Wraps `claude -p` with session tracking |
+
+Unknown atom keys are treated as module names directly — pass a mock module for testing.
+
+### Idea 2: Conversation — Context That Compounds
+
+A `%Quicksilver.Conversation{}` is a struct (not a process) that tracks message history and configuration. The caller owns it; Quicksilver never persists it. Each call to `send/2` returns an updated conversation with the new exchange appended:
+
+```elixir
+ctx = Quicksilver.Conversation.new(backend: :anthropic)
+{:ok, response, ctx} = Quicksilver.Conversation.send(ctx, "What is GenServer?")
+{:ok, response, ctx} = Quicksilver.Conversation.send(ctx, "How does handle_call work?")
+# ctx now carries both exchanges — the LLM sees the full conversation
+```
+
+This is the core pattern: **a value that grows with each interaction**. The second question benefits from the context of the first. History accumulates in the struct; the LLM receives the full thread on every call.
+
+The same struct drives two modes, distinguished only by the `tools` field:
+
+**Bare chat** (`tools: :none`) — each `send/2` makes a single LLM call. Simple question-and-answer with accumulating context.
+
+**Tool-calling** (`tools: :all` or a list) — each `send/2` enters an iterative loop: the LLM can call tools (read files, search code, edit files), observe results, and continue reasoning until it produces a final text response. This is the "coding assistant" mode.
+
+```elixir
+# Bare chat — single LLM call per send
+ctx = Quicksilver.Conversation.new()
+{:ok, response, ctx} = Quicksilver.Conversation.send(ctx, "Hello!")
+
+# Tool-calling — iterative reasoning loop per send
+ctx = Quicksilver.Conversation.new(tools: :all, workspace_root: File.cwd!())
+{:ok, response, ctx} = Quicksilver.Conversation.send(ctx, "Read mix.exs and summarize the deps")
+# The LLM called read_file internally, saw the contents, then answered
+```
+
+Both are the same struct, the same `send/2` function, the same return type. The difference is configuration, not architecture.
+
+### What Quicksilver Is Not
+
+Quicksilver provides **ephemeral conversation threads**, not agents. Real agents — things with goals, directives, persistence, long-term memory — belong in a layer above. Each such agent would own one or more Quicksilver conversations.
+
+| Concern | Quicksilver | Layer Above |
+|---------|-------------|-------------|
+| LLM calls | Yes | No (uses Quicksilver) |
+| Message history | In-memory, ephemeral | Persists to disk/DB |
+| Tool execution | Yes | Registers custom tools |
+| Conversation threads | Creates and manages | Owns one or more |
+| Goals / directives | No | Yes |
+| Long-term memory | No | Yes |
 
 ## Quick Start
 
-### Start the Terminal Chat Interface
+### Programmatic Usage
+
+```elixir
+# One-shot question (no state management)
+{:ok, answer} = Quicksilver.ask("What is 2 + 2?")
+{:ok, answer} = Quicksilver.ask("Explain GenServer", backend: :anthropic)
+
+# Multi-turn conversation
+ctx = Quicksilver.Conversation.new(backend: :openai)
+{:ok, response, ctx} = Quicksilver.Conversation.send(ctx, "What is GenServer?")
+{:ok, response, ctx} = Quicksilver.Conversation.send(ctx, "Show me an example")
+
+# With system prompt
+ctx = Quicksilver.Conversation.new(
+  backend: :anthropic,
+  system_prompt: "You are a concise Elixir expert."
+)
+
+# Tool-calling conversation
+ctx = Quicksilver.Conversation.new(
+  tools: :all,
+  workspace_root: File.cwd!(),
+  approve: fn _action, _details -> :approved end
+)
+{:ok, response, ctx} = Quicksilver.Conversation.send(ctx, "Read mix.exs and list the deps")
+
+# Selective tools
+ctx = Quicksilver.Conversation.new(tools: ["read_file", "search_files"])
+
+# History management
+Quicksilver.Conversation.history(ctx)    # => [%{role: "user", ...}, ...]
+ctx = Quicksilver.Conversation.clear(ctx)  # clear history, keep config
+```
+
+### Terminal Chat
 
 ```bash
-# Easiest way - start chatting immediately
 mix run start_chat.exs
 ```
 
 Or from IEx:
+
 ```elixir
 iex -S mix
-iex> Quicksilver.Interfaces.Terminal.start()
+iex> Quicksilver.chat()
+iex> Quicksilver.chat(backend: :openai, tools: :all)
 ```
 
-### Try These Commands
+Commands: `tools`, `help`, `history`, `clear`, `model`, `models`, `exit`
 
-Once in the terminal:
-- `tools` - See what the agent can do
-- `agents` - List available agents
-- `agent <name>` - Switch to a different agent
-- `help` - Show all commands
-- `exit` - Quit
+### Full-Screen Coding Harness
 
-### Example Questions
-
-**File Operations:**
-```
-Read the mix.exs file
-What dependencies does this project have?
-Show me the contents of lib/quicksilver/tools/registry.ex
-```
-
-**Search Operations:**
-```
-Search for defmodule in the codebase
-Find all files with "GenServer" in them
-Search for the word "tool" in .ex files
-```
-
-**Analysis:**
-```
-What is this project about?
-What are the main components of this project?
-List all the modules in lib/quicksilver/tools/
-```
-
-## Features
-
-### 🔧 Tool-Calling Agent
-
-The **ToolAgent** can autonomously use tools to answer your questions:
-
-- **read_file** - Read any file in the workspace
-- **search_files** - Search the codebase with ripgrep/grep
-- Iterative reasoning (up to 10 tool calls per task)
-- Robust JSON parsing for various LLM formats
-
-### 🤖 Multi-Agent System
-
-Switch between specialized agents during a conversation:
-
-```elixir
-you> agents                    # List all agents
-you> agent tool_agent          # Switch to tool agent
-you> What tools do you have?   # Agent responds
-```
-
-History is preserved when switching agents.
-
-### 🔌 Backend Abstraction
-
-Works with any LLM backend:
-
-```elixir
-# Direct backend usage
-{:ok, response} = Quicksilver.Backends.LlamaCpp.complete(
-  LlamaCpp,
-  [%{role: "user", content: "Hello!"}]
-)
-
-IO.puts(response)
-```
-
-## Testing
-
-Run the test suite:
+A full-screen terminal UI (built on [Breeze](https://defbreeze.com/)) with the coding tools:
 
 ```bash
-mix run test_tools.exs
+mix run start_tui.exs                 # default backend
+mix run start_tui.exs opus            # or any model spec: sonnet, glm, scx:Kimi-K2.7-Code, ...
 ```
 
-This validates:
-- Tool registration and listing
-- File reading capability
-- File searching capability
-- End-to-end agent task execution
+- `/model` opens a model picker (`/model haiku` switches directly); the history carries over
+- File edits and creations open an approval dialog showing the diff (`a` approve, `r` reject, `q` stop the turn)
+- `Esc` cancels a running turn; `Ctrl+O` shows tool output; `PageUp` moves to the transcript for scrolling
+- `/copy` puts the last reply on the clipboard (OSC 52; the terminal must allow it), `/compact`, `/clear`, `/help`, `/exit` (or `Ctrl+C`)
+- Mouse capture is off, so your terminal's own text selection still works
+
+Each session is saved as Markdown while it runs, in `~/.local/share/quicksilver/transcripts/`. To change or turn that off:
+
+```elixir
+config :quicksilver, :transcripts, enabled: true, dir: "~/.local/share/quicksilver/transcripts"
+```
 
 ## Architecture
 
 ```
-Terminal → Agent → Backend (LLM)
-             ↓
-          Tools
-          (read_file, search_files)
+Layer Above (your code)
+  - Goals, directives, persistence
+  - Owns one or more Conversations
+          |
+          v
+Quicksilver.Conversation (struct, not process)
+  - Ephemeral message thread
+  - Optional tool-calling loop
+  - Approval callback for destructive ops
+          |
+          v
+Quicksilver.LlmEngine
+  - Backend-agnostic completions
+  - Stateless and stateful backends
+  - Health checks
 ```
 
-### Adding New Agents
+### Supervision Tree
 
-1. Create your agent module with `execute_task/3`
-2. Add to supervision tree in `lib/application.ex`
-3. Register in terminal's `@available_agents`
+```elixir
+Quicksilver.Application
+├── Quicksilver.LlmEngine.Backends.LlamaCpp (GenServer — manages local server)
+├── Quicksilver.Tools.Registry (GenServer — tool registration)
+└── Quicksilver.Tools.RepositoryMap.Cache.Server (GenServer — PageRank cache)
+```
 
-See `QUICKSILVER.md` for detailed architecture.
+Conversations are structs — no processes, no supervision needed. The caller owns the struct and its lifecycle.
 
-## Adding New Tools
+### Conversation Struct
 
-1. Implement `Quicksilver.Tools.Behaviour`:
-   ```elixir
-   defmodule MyTool do
-     @behaviour Quicksilver.Tools.Behaviour
+```elixir
+%Quicksilver.Conversation{
+  history: [],                  # accumulated message list
+  system_prompt: nil,           # prepended to every LLM call
+  tools: :none,                 # :none | :all | ["read_file", "search_files", ...]
+  backend: :llama_cpp,          # :llama_cpp | :openai | :anthropic | :claude_cli | module
+  backend_state: %{},           # for stateful backends (e.g. claude_cli session_id)
+  workspace_root: nil,          # base directory for file operations
+  max_iterations: 50,           # max tool-calling iterations per send
+  per_iteration_timeout: 300_000,  # 5min timeout per LLM call
+  approve: nil,                 # fn(action_type, details) -> :approved | :rejected | :quit_session
+  stream_callback: nil,         # fn(event) -> any() for streaming
+  pending_images: []            # multi-modal image accumulator
+}
+```
 
-     def name, do: "my_tool"
-     def description, do: "Does something useful"
-     def parameters_schema, do: %{...}
-     def execute(args, context), do: {:ok, result}
-   end
-   ```
+## Tools
 
-2. Register in `lib/quicksilver/tools.ex`
+Tools let the LLM interact with the filesystem. They're defined via `Quicksilver.Tools.Behaviour` and managed by a central Registry.
+
+**Read-only:**
+- `read_file` — Read file contents (max 100KB)
+- `search_files` — Search codebase with ripgrep/grep
+- `list_files` — List files with glob patterns
+- `get_repository_context` — PageRank-based code analysis
+- `run_tests` — Run `mix test`
+
+**Write (require approval):**
+- `create_file` — Create new files
+- `edit_file` — Edit via exact string replacement (uniqueness-validated)
+
+Write tools call `context.approve.(action_type, details)` before making changes. When `approve` is `nil`, the Terminal interface injects an IO-based approval prompt; programmatic callers provide their own callback.
+
+### Adding a Tool
+
+```elixir
+defmodule MyTool do
+  @behaviour Quicksilver.Tools.Behaviour
+
+  def name, do: "my_tool"
+  def description, do: "Does something useful"
+  def parameters_schema, do: %{"type" => "object", "properties" => %{...}}
+  def execute(args, context), do: {:ok, "result"}
+end
+```
+
+Register in `lib/quicksilver/tools/tools.ex` `register_default_tools/0`.
 
 ## Configuration
 
-See `config/config.exs` for llama.cpp server settings:
-- Model path and file
-- Server port
-- GPU layers
-- Context size
-- **auto_start** - Set to `true` to automatically load model on startup (defaults to `false`)
-
-### Backend Management
-
-Quicksilver provides flexible control over the LLM backend:
-
-#### Manual Start (Default - Recommended)
-
-By default, Quicksilver does NOT auto-start the server. This prevents unexpected resource usage:
-
 ```elixir
 # config/config.exs
-llama_cpp: %{
-  auto_start: false  # or omit - defaults to false
-}
+
+# Local LlamaCpp
+config :quicksilver, Quicksilver.LlmEngine.Backends.LlamaCpp,
+  server_path: "/path/to/llama-server",
+  model_path: "/path/to/models/",
+  model_file: "model.gguf",
+  port: 8080,
+  threads: 16,
+  ctx_size: 8192,
+  gpu_layers: 99,
+  auto_start: true
+
+# OpenAI
+config :quicksilver, Quicksilver.LlmEngine.Backends.OpenAI,
+  api_key: System.get_env("OPENAI_API_KEY"),
+  model: "gpt-4o"
+
+# Anthropic
+config :quicksilver, Quicksilver.LlmEngine.Backends.Anthropic,
+  api_key: System.get_env("ANTHROPIC_API_KEY"),
+  model: "claude-sonnet-4-6"
 ```
 
-#### Auto-Start
-
-To automatically load the model on startup, set `auto_start: true`:
+## API Reference
 
 ```elixir
-# config/config.exs
-llama_cpp: %{
-  model_file: "Llama-3.3-70B-Instruct-Q4_K_M.gguf",
-  auto_start: false  # Don't load model on startup
-}
+# One-shot
+Quicksilver.ask(message, opts)
+
+# Conversations
+ctx = Quicksilver.Conversation.new(opts)
+{:ok, response, ctx} = Quicksilver.Conversation.send(ctx, message)
+Quicksilver.Conversation.history(ctx)
+Quicksilver.Conversation.clear(ctx)
+
+# LLM Engine (direct access, bypassing Conversation)
+Quicksilver.LlmEngine.complete(messages, backend: :openai)
+Quicksilver.LlmEngine.complete_with_state(messages, state, backend: :claude_cli)
+Quicksilver.LlmEngine.health_check(backend: :llama_cpp)
+
+# Tools
+Quicksilver.list_tools()
+Quicksilver.register_tool(module)
+Quicksilver.execute_tool(name, args, context)
 ```
 
-Then start the backend manually when ready:
+## Testing
 
-**Option 1: Standalone Server (Recommended)**
-```elixir
-# Start server that persists across Quicksilver restarts
-iex> Quicksilver.Backends.LlamaCpp.start_standalone()
-
-# Later, when done:
-iex> Quicksilver.Backends.LlamaCpp.stop_standalone()
+```bash
+mix test
 ```
 
-**Option 2: Managed Server**
-```elixir
-# Server shuts down when Quicksilver exits
-iex> Quicksilver.Backends.LlamaCpp.start_owned_server()
-```
-
-**Option 3: Auto-Initialize**
-```elixir
-# Connect to existing server or start new one
-iex> Quicksilver.Backends.LlamaCpp.initialize()
-```
-
-#### Checking Server Status
+Mock backends: pass any module as `backend:` — unknown atoms are treated as module names.
 
 ```elixir
-iex> Quicksilver.Backends.LlamaCpp.server_running?()
-true
+defmodule MockBackend do
+  @behaviour Quicksilver.LlmEngine.Backend
+  def complete(_messages, _opts), do: {:ok, "mock response"}
+  def health_check(_opts), do: :ok
+end
 
-iex> Quicksilver.Backends.LlamaCpp.health_check(LlamaCpp)
-:ok
-```
-
-## Project Status
-
-✅ Tool-calling system working
-✅ Multi-agent terminal interface
-✅ Read and search tools implemented
-✅ Full test coverage
-✅ Production-ready architecture
-
-## Troubleshooting
-
-**"Backend not ready"** - Wait a few seconds for the llama.cpp server to finish loading the model
-
-**No tool calls happening** - Check debug logs to see LLM output, try more explicit requests, some models are better at tool-calling than others
-
-**Agent gives wrong answers** - Try `clear` command to reset history, rephrase your question more specifically
-
-## Advanced Usage
-
-### Direct API Access
-
-Call the ToolAgent directly from Elixir code:
-
-```elixir
-{:ok, response} = Quicksilver.Agents.ToolAgent.execute_task(
-  Quicksilver.Agents.ToolAgent,
-  "What is this project about?",
-  workspace_root: File.cwd!()
-)
-
-IO.puts(response)
+ctx = Quicksilver.Conversation.new(backend: MockBackend)
+{:ok, "mock response", _ctx} = Quicksilver.Conversation.send(ctx, "hello")
 ```

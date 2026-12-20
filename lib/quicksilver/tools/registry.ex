@@ -33,6 +33,24 @@ defmodule Quicksilver.Tools.Registry do
   end
 
   @doc """
+  Register an external tool (e.g. from MCP) with a function-based executor.
+
+  Accepts a map with :name, :description, :parameters_schema, and :executor (fn/2).
+  """
+  @spec register_external(map()) :: {:ok, String.t()} | {:error, String.t()}
+  def register_external(%{name: _, description: _, parameters_schema: _, executor: _} = tool) do
+    GenServer.call(__MODULE__, {:register_external, tool})
+  end
+
+  @doc """
+  Remove a tool by name.
+  """
+  @spec deregister(String.t()) :: :ok
+  def deregister(tool_name) do
+    GenServer.call(__MODULE__, {:deregister, tool_name})
+  end
+
+  @doc """
   List all registered tools with their metadata.
 
   Returns a list of maps containing name, description, and parameters_schema.
@@ -45,11 +63,19 @@ defmodule Quicksilver.Tools.Registry do
   @doc """
   Execute a tool by name with the given arguments and context.
 
+  The tool runs in the caller's process, not the registry's: tools can block
+  for a long time (approval prompts wait on the user, `run_tests` runs the
+  whole suite), which must neither hit a GenServer.call timeout nor stall the
+  registry for other agents.
+
   Returns {:ok, result} on success or {:error, reason} on failure.
   """
   @spec execute_tool(String.t(), map(), map()) :: {:ok, String.t()} | {:error, String.t()}
   def execute_tool(tool_name, args, context \\ %{}) do
-    GenServer.call(__MODULE__, {:execute, tool_name, args, context}, 30_000)
+    case get_tool(tool_name) do
+      {:ok, tool_info} -> run_tool(tool_info, args, context)
+      {:error, :not_found} -> {:error, "Tool '#{tool_name}' not found"}
+    end
   end
 
   @doc """
@@ -69,7 +95,6 @@ defmodule Quicksilver.Tools.Registry do
 
   @impl true
   def handle_call({:register, tool_module}, _from, state) do
-    # Verify the module implements the behaviour
     if implements_behaviour?(tool_module) do
       tool_name = tool_module.name()
 
@@ -81,11 +106,32 @@ defmodule Quicksilver.Tools.Registry do
       }
 
       new_state = put_in(state, [:tools, tool_name], tool_info)
-      Logger.info("Registered tool: #{tool_name}")
+      Logger.debug("Registered tool: #{tool_name}")
       {:reply, {:ok, tool_name}, new_state}
     else
       {:reply, {:error, "Module does not implement Quicksilver.Tools.Behaviour"}, state}
     end
+  end
+
+  @impl true
+  def handle_call({:register_external, tool}, _from, state) do
+    tool_info = %{
+      name: tool.name,
+      description: tool.description,
+      parameters_schema: tool.parameters_schema,
+      executor: tool.executor
+    }
+
+    new_state = put_in(state, [:tools, tool.name], tool_info)
+    Logger.debug("Registered external tool: #{tool.name}")
+    {:reply, {:ok, tool.name}, new_state}
+  end
+
+  @impl true
+  def handle_call({:deregister, tool_name}, _from, state) do
+    new_state = update_in(state, [:tools], &Map.delete(&1, tool_name))
+    Logger.debug("Deregistered tool: #{tool_name}")
+    {:reply, :ok, new_state}
   end
 
   @impl true
@@ -115,32 +161,32 @@ defmodule Quicksilver.Tools.Registry do
   end
 
   @impl true
-  def handle_call({:execute, tool_name, args, context}, _from, state) do
-    case Map.get(state.tools, tool_name) do
-      nil ->
-        {:reply, {:error, "Tool '#{tool_name}' not found"}, state}
-
-      tool_info ->
-        Logger.debug("Executing tool: #{tool_name} with args: #{inspect(args)}")
-
-        result =
-          try do
-            tool_info.module.execute(args, context)
-          rescue
-            e ->
-              Logger.error("Tool execution error: #{inspect(e)}")
-              {:error, "Tool execution failed: #{Exception.message(e)}"}
-          end
-
-        Logger.debug("Tool result: #{inspect(result)}")
-        {:reply, result, state}
-    end
-  end
+  def handle_info(_msg, state), do: {:noreply, state}
 
   ## Private Functions
 
+  defp run_tool(tool_info, args, context) do
+    Logger.debug("Executing tool: #{tool_info.name} with args: #{inspect(args)}")
+
+    result =
+      try do
+        execute_tool_info(tool_info, args, context)
+      rescue
+        e ->
+          Logger.error("Tool execution error: #{inspect(e)}")
+          {:error, "Tool execution failed: #{Exception.message(e)}"}
+      end
+
+    Logger.debug("Tool result: #{inspect(result)}")
+    result
+  end
+
+  # Module tools implement Quicksilver.Tools.Behaviour; external tools
+  # (e.g. from MCP via register_external/1) carry an executor fn.
+  defp execute_tool_info(%{module: mod}, args, context), do: mod.execute(args, context)
+  defp execute_tool_info(%{executor: fun}, args, context), do: fun.(args, context)
+
   defp implements_behaviour?(module) do
-    # Check if module exports the required callbacks
     behaviours = module.module_info(:attributes)[:behaviour] || []
     Quicksilver.Tools.Behaviour in behaviours
   rescue
