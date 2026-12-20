@@ -12,6 +12,7 @@ defmodule Quicksilver.LlmEngine do
     openai: Quicksilver.LlmEngine.Backends.OpenAI,
     anthropic: Quicksilver.LlmEngine.Backends.Anthropic,
     mistral: Quicksilver.LlmEngine.Backends.Mistral,
+    scx: Quicksilver.LlmEngine.Backends.Scx,
     claude_cli: Quicksilver.LlmEngine.Backends.ClaudeCli,
     claude_cli_server: Quicksilver.LlmEngine.Backends.ClaudeCliServer
   }
@@ -23,7 +24,8 @@ defmodule Quicksilver.LlmEngine do
     openai_compatible: "OpenAI-compatible API",
     openai: "OpenAI",
     anthropic: "Anthropic API",
-    mistral: "Mistral"
+    mistral: "Mistral",
+    scx: "SCX (Southern Cross AI)"
   }
 
   def available_backends, do: Map.keys(@backends)
@@ -95,6 +97,19 @@ defmodule Quicksilver.LlmEngine do
         {:error, reason} -> {:error, reason}
       end
     end
+  end
+
+  @doc """
+  Model IDs the backend can serve, for backends that can list them
+  (`{:error, :not_supported}` otherwise).
+  """
+  @spec list_models(atom()) :: {:ok, [String.t()]} | {:error, term()}
+  def list_models(backend_key) do
+    backend = resolve_backend(backend_key)
+
+    if Code.ensure_loaded?(backend) and function_exported?(backend, :list_models, 0),
+      do: backend.list_models(),
+      else: {:error, :not_supported}
   end
 
   @doc """

@@ -33,6 +33,9 @@ defmodule Quicksilver.LlmEngine.Backends.OpenAI do
   @impl true
   def native_tools?, do: true
 
+  @doc "Model IDs available to the configured key (`GET /v1/models`)."
+  def list_models, do: OpenAICompatible.list_models(config())
+
   defp config do
     configured =
       (Application.get_env(:quicksilver, __MODULE__) || [])

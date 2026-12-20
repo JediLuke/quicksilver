@@ -32,13 +32,15 @@ Under the hood, each backend implements the `Quicksilver.LlmEngine.Backend` beha
             {:ok, String.t(), map()} | {:error, term}
 ```
 
-Four backends ship with Quicksilver:
+Backends that ship with Quicksilver:
 
 | Key | Type | Notes |
 |-----|------|-------|
 | `:llama_cpp` | Local inference (GenServer) | Manages a local llama.cpp server process |
+| `:openai_compatible` | Any `/chat/completions` API (stateless) | OpenRouter, vLLM, Ollama, ... |
 | `:openai` | OpenAI API (stateless) | GPT-4o and compatible models |
-| `:anthropic` | Anthropic API (stateless) | Claude models via HTTP |
+| `:scx` | SCX / Southern Cross AI (stateless) | OpenAI-compatible preset for api.scx.ai (GLM, Kimi, DeepSeek, ...) |
+| `:anthropic` | Claude API (stateless) | Messages API with native tool calling; key, `ANTHROPIC_AUTH_TOKEN` or `ant auth login` |
 | `:claude_cli` | Claude CLI (stateful) | Wraps `claude -p` with session tracking |
 
 Unknown atom keys are treated as module names directly — pass a mock module for testing.
@@ -138,7 +140,28 @@ iex> Quicksilver.chat()
 iex> Quicksilver.chat(backend: :openai, tools: :all)
 ```
 
-Commands: `tools`, `help`, `history`, `clear`, `exit`
+Commands: `tools`, `help`, `history`, `clear`, `model`, `models`, `exit`
+
+### Full-Screen Coding Harness
+
+A full-screen terminal UI (built on [Breeze](https://defbreeze.com/)) with the coding tools:
+
+```bash
+mix run start_tui.exs                 # default backend
+mix run start_tui.exs opus            # or any model spec: sonnet, glm, scx:Kimi-K2.7-Code, ...
+```
+
+- `/model` opens a model picker (`/model haiku` switches directly); the history carries over
+- File edits and creations open an approval dialog showing the diff (`a` approve, `r` reject, `q` stop the turn)
+- `Esc` cancels a running turn; `Ctrl+O` shows tool output; `PageUp` moves to the transcript for scrolling
+- `/copy` puts the last reply on the clipboard (OSC 52; the terminal must allow it), `/compact`, `/clear`, `/help`, `/exit` (or `Ctrl+C`)
+- Mouse capture is off, so your terminal's own text selection still works
+
+Each session is saved as Markdown while it runs, in `~/.local/share/quicksilver/transcripts/`. To change or turn that off:
+
+```elixir
+config :quicksilver, :transcripts, enabled: true, dir: "~/.local/share/quicksilver/transcripts"
+```
 
 ## Architecture
 

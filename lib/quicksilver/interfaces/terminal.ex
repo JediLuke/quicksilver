@@ -5,7 +5,7 @@ defmodule Quicksilver.Interfaces.Terminal do
   Uses a `Quicksilver.Conversation` struct to manage the conversation thread.
   """
 
-  alias Quicksilver.Conversation
+  alias Quicksilver.{Conversation, LlmEngine, Models}
 
   defmodule State do
     defstruct [:context]
@@ -19,6 +19,7 @@ defmodule Quicksilver.Interfaces.Terminal do
         ctx = Conversation.new(
           tools: Keyword.get(opts, :tools, :none),
           backend: backend,
+          model: Keyword.get(opts, :model),
           backend_state: Keyword.get(opts, :backend_state, %{}),
           workspace_root: Keyword.get(opts, :workspace_root, File.cwd!()),
           system_prompt: Keyword.get(opts, :system_prompt),
@@ -67,7 +68,7 @@ defmodule Quicksilver.Interfaces.Terminal do
     Quicksilver - Terminal Chat
     ===========================
 
-    Backend: #{ctx.backend}
+    Model: #{Models.label(ctx.backend, ctx.model)}   (switch with: model <name>)
     Tools: #{tools_info}
 
     Type 'help' for commands, 'exit' to quit, or just chat!
@@ -118,6 +119,17 @@ defmodule Quicksilver.Interfaces.Terminal do
             loop(state)
         end
 
+      {:command, {:model, nil}} ->
+        show_models(state.context)
+        loop(state)
+
+      {:command, {:model, spec}} ->
+        loop(%{state | context: switch_model(state.context, spec)})
+
+      {:command, {:models, backend}} ->
+        show_available_models(backend || state.context.backend)
+        loop(state)
+
       {:message, ""} ->
         loop(state)
 
@@ -134,7 +146,67 @@ defmodule Quicksilver.Interfaces.Terminal do
   defp parse_command("history"), do: {:command, :history}
   defp parse_command("tools"), do: {:command, :tools}
   defp parse_command("compact"), do: {:command, :compact}
+  defp parse_command("/" <> command) when command != "", do: parse_command(command)
+
+  defp parse_command("model" <> rest) when rest == "" or binary_part(rest, 0, 1) == " ",
+    do: {:command, {:model, non_empty(String.trim(rest))}}
+
+  defp parse_command("models" <> rest) when rest == "" or binary_part(rest, 0, 1) == " ",
+    do: {:command, {:models, rest |> String.trim() |> non_empty() |> to_backend()}}
+
   defp parse_command(text), do: {:message, text}
+
+  defp non_empty(""), do: nil
+  defp non_empty(text), do: text
+
+  defp to_backend(nil), do: nil
+  defp to_backend(name), do: Enum.find(LlmEngine.available_backends(), &(Atom.to_string(&1) == name)) || name
+
+  defp show_models(ctx) do
+    current = {ctx.backend, ctx.model || Models.default_model(ctx.backend)}
+    IO.puts("\nCurrent model: #{Models.label(ctx.backend, ctx.model)}\n")
+
+    Enum.each(Models.catalog(), fn entry ->
+      marker = if {entry.backend, entry.model || Models.default_model(entry.backend)} == current, do: "*", else: " "
+      IO.puts("  #{marker} #{String.pad_trailing(entry.alias, 10)} #{entry.description}")
+    end)
+
+    IO.puts("""
+
+    model <alias>           switch, e.g. `model opus`
+    model <backend:model>   any model a backend serves, e.g. `model scx:Kimi-K3`
+    models [backend]        list what a backend serves
+    """)
+  end
+
+  defp switch_model(ctx, spec) do
+    with {:ok, {backend, model}} <- Models.resolve(spec),
+         :ok <- Models.check(backend, model) do
+      IO.puts("\nSwitched to #{Models.label(backend, model)}. History kept.\n")
+      Conversation.set_model(ctx, backend, model)
+    else
+      {:error, reason} ->
+        IO.puts("\n#{reason}\n")
+        ctx
+    end
+  end
+
+  defp show_available_models(backend) when is_atom(backend) do
+    case LlmEngine.list_models(backend) do
+      {:ok, ids} ->
+        IO.puts("\n#{backend} serves #{length(ids)} models:")
+        Enum.each(Enum.sort(ids), &IO.puts("  #{backend}:#{&1}"))
+        IO.puts("")
+
+      {:error, :not_supported} ->
+        IO.puts("\n#{backend} can't list its models\n")
+
+      {:error, reason} ->
+        IO.puts("\nCouldn't list #{backend} models: #{inspect(reason)}\n")
+    end
+  end
+
+  defp show_available_models(name), do: IO.puts("\nUnknown backend #{inspect(name)}\n")
 
   defp show_help do
     IO.puts("""
@@ -147,6 +219,8 @@ defmodule Quicksilver.Interfaces.Terminal do
     compact             - Summarize and compact conversation history
     history             - Show conversation history
     tools               - Show available tools
+    model [name]        - Show the model catalog, or switch model (e.g. model opus)
+    models [backend]    - List every model a backend serves
 
     Multi-line input:
     -------------------

@@ -32,20 +32,35 @@ defmodule Quicksilver.ContextLib.ElixirCodingAssistant do
   but defaults to Elixir-appropriate tools and system prompt.
   """
   def start(opts \\ []) do
+    opts |> options() |> Quicksilver.Interfaces.Terminal.start()
+  end
+
+  @doc """
+  Start the full-screen Breeze coding harness with the same preset.
+  See `Quicksilver.Interfaces.Tui.start/1` for its options.
+  """
+  def start_tui(opts \\ []) do
+    opts |> options() |> Quicksilver.Interfaces.Tui.start()
+  end
+
+  @doc """
+  The preset's conversation options (tools, system prompt, project
+  instructions, workspace), with `opts` taking precedence.
+  """
+  def options(opts \\ []) do
     workspace = Keyword.get(opts, :workspace_root, File.cwd!())
     project_instructions = load_project_instructions(workspace)
     system_prompt = build_system_prompt(workspace, project_instructions)
 
-    opts =
+    Keyword.merge(
       [
         tools: @tools,
         system_prompt: system_prompt,
         project_instructions: project_instructions,
         workspace_root: workspace
-      ]
-      |> Keyword.merge(opts)
-
-    Quicksilver.Interfaces.Terminal.start(opts)
+      ],
+      opts
+    )
   end
 
   @doc """
@@ -163,4 +178,5 @@ defmodule CodingAssistant do
   Short alias for `Quicksilver.ContextLib.ElixirCodingAssistant` for IEx convenience.
   """
   defdelegate start(opts \\ []), to: Quicksilver.ContextLib.ElixirCodingAssistant
+  defdelegate start_tui(opts \\ []), to: Quicksilver.ContextLib.ElixirCodingAssistant
 end

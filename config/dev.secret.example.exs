@@ -23,3 +23,4 @@ config :quicksilver, Quicksilver.LlmEngine.Backends.LlamaCpp,
 # API keys (alternatively export the env vars named in config/config.exs)
 # config :quicksilver, Quicksilver.LlmEngine.Backends.Anthropic, api_key: "sk-ant-..."
 # config :quicksilver, Quicksilver.LlmEngine.Backends.OpenAICompatible, api_key: "sk-or-..."
+# config :quicksilver, Quicksilver.LlmEngine.Backends.Scx, api_key: "..."

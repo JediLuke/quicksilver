@@ -102,7 +102,8 @@ The `LlmEngine` facade resolves backend atoms to modules:
 - `:llama_cpp` → `Quicksilver.LlmEngine.Backends.LlamaCpp` (local llama.cpp, GenServer; native tools via `OpenAICompatible.chat/3`)
 - `:openai_compatible` → `Quicksilver.LlmEngine.Backends.OpenAICompatible` (any `/chat/completions` server: OpenRouter, Mistral, vLLM, Ollama, ...; stateless)
 - `:openai` → `Quicksilver.LlmEngine.Backends.OpenAI` (`OpenAICompatible` preset for api.openai.com)
-- `:anthropic` → `Quicksilver.LlmEngine.Backends.Anthropic` (Anthropic API, stateless)
+- `:anthropic` → `Quicksilver.LlmEngine.Backends.Anthropic` (Claude Messages API over raw HTTP, stateless; native tools — replays Claude's raw content blocks, kept under `:anthropic_content` on assistant messages, and retries once without thinking blocks if an edited history invalidates them)
+- `:scx` → `Quicksilver.LlmEngine.Backends.Scx` (`OpenAICompatible` preset for api.scx.ai)
 - `:claude_cli` → `Quicksilver.LlmEngine.Backends.ClaudeCli` (Claude CLI headless, stateful)
 
 Unknown atoms are treated as module names directly (useful for testing with mock backends).
@@ -145,6 +146,7 @@ lib/
 ├── quicksilver/
 │   ├── conversation.ex                         # Primary abstraction (struct + API + send logic)
 │   ├── session_reaper.ex                       # Cleans up claude CLI processes
+│   ├── models.ex                               # Model catalog + spec resolution (/model)
 │   ├── context_lib/elixir_coding_assistant.ex  # Coding preset (tools + prompt), used by start_chat.exs
 │   ├── tools/                                  # Tool system
 │   │   ├── behaviour.ex
@@ -161,8 +163,10 @@ lib/
 │   │       ├── graph/builder.ex, ranker.ex
 │   │       └── parser/entity.ex, elixir_parser.ex, repository_parser.ex
 │   └── interfaces/
-│       ├── terminal.ex                         # Terminal chat (injects IO-based approval)
-│       └── interactive.ex                      # IO-based approval UI (diff display, prompts)
+│       ├── terminal.ex                         # Line-based terminal chat (injects IO-based approval)
+│       ├── interactive.ex                      # IO-based approval UI (diff display, prompts)
+│       ├── tui.ex, tui/view.ex                 # Full-screen Breeze harness (start_tui.exs)
+│       └── transcript.ex                       # Markdown transcript, appended as a session runs
 │
 └── llm_engine/                                 # LLM backends
     ├── llm_engine.ex                           # Facade with backend resolution
@@ -250,9 +254,11 @@ See `RUNNING_LOCALLY.md` for running with local models.
 ## Testing
 
 - Unit tests in `test/` directory
-- Run terminal with `mix run start_chat.exs` for manual testing
+- Run terminal with `mix run start_chat.exs` (line-based) or `mix run start_tui.exs [model]` (full-screen) for manual testing
+- TUI tests use `Breeze.Test`; turns finish in another process, so poll the rendered screen
 - `mix test` runs all tests
 - Mock backends: pass module directly as `backend:` option (e.g., `backend: MyMockBackend`)
+- Live check of an API backend (spends a few cents): `mix run scripts/smoke.exs scx|anthropic`
 
 ## Common Pitfalls
 
@@ -263,3 +269,4 @@ See `RUNNING_LOCALLY.md` for running with local models.
 5. **Backend resolution** — atom keys (`:openai`, `:anthropic`) are resolved by `LlmEngine.resolve_backend/1`. Unknown atoms are treated as module names directly.
 6. **`function_exported?/3` needs a loaded module** — call `Code.ensure_loaded?/1` first; in dev/test, modules load lazily and `function_exported?` is false until they do.
 7. **Port `{:spawn, cmd}` already prepends `exec`** — Erlang runs it as `/bin/sh -c "exec cmd"`, so the port's `os_pid` is the command itself; adding your own `exec` breaks the command.
+8. **The TUI view must never block** — Breeze calls views with a 5 s timeout. Turns run in a spawned process that sends `stream_callback` events, approval requests and its result back to the view. Keys the view needs ahead of the focused textarea (e.g. Ctrl+O) go in `put_local_keybindings/2`; Ctrl+C always ends a Breeze session. Nothing may write to stdout/stderr while it runs (MCP servers' stderr is merged into their port for that reason).
